@@ -182,13 +182,15 @@ function getMagazineDiscussionTimestamp(section) {
 
 function createMangaSortControl() {
     const wrapper = document.createElement("div");
-    wrapper.className = "manga-sort-control";
+    wrapper.className = "catalog-sort";
 
     const label = document.createElement("label");
-    label.textContent = "Ordenar mangas:";
+    label.htmlFor = "mangaSort";
+    label.textContent = "Ordenar mangas por";
 
     const select = document.createElement("select");
     select.id = "mangaSort";
+    select.className = "field";
 
     const options = [
         {
@@ -215,11 +217,6 @@ function createMangaSortControl() {
     });
 
     select.addEventListener("change", renderCatalog);
-
-    label.htmlFor = "mangaSort";
-    label.textContent = "Ordenar mangas por";
-
-    wrapper.className = "catalog-sort";
 
     wrapper.appendChild(label);
     wrapper.appendChild(select);
