@@ -516,6 +516,64 @@ def delete_user(user_id: int) -> None:
         conn.execute("DELETE FROM users WHERE id = %s", (int(user_id),))
 
 
+def list_users() -> list[dict]:
+    """Todas las cuentas registradas (con contraseña definida)."""
+
+    with db.connection() as conn:
+
+        rows = conn.execute(
+            f"SELECT {_USER_COLUMNS} FROM users "
+            "WHERE password_hash IS NOT NULL "
+            "ORDER BY id"
+        ).fetchall()
+
+    return [_user_row(row) for row in rows if row is not None]  # type: ignore[misc]
+
+
+def load_sent_notifications(user_id: int) -> set[tuple[int, str, int, str]]:
+
+    with db.connection() as conn:
+
+        rows = conn.execute(
+            "SELECT mal_id, event_kind, volume, release_date "
+            "FROM sent_notifications WHERE user_id = %s",
+            (int(user_id),)
+        ).fetchall()
+
+    return {
+        (row["mal_id"], row["event_kind"], row["volume"], row["release_date"])
+        for row in rows
+    }
+
+
+def record_sent_notifications(
+    user_id: int, items: list[tuple[int, str, int, str]]
+) -> None:
+
+    if not items:
+        return
+
+    uid = int(user_id)
+
+    with db.connection() as conn:
+
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO sent_notifications (
+                    user_id, mal_id, event_kind, volume, release_date
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, mal_id, event_kind, volume, release_date)
+                DO NOTHING
+                """,
+                [
+                    (uid, int(mal_id), str(kind), int(vol), str(rel_date))
+                    for mal_id, kind, vol, rel_date in items
+                ]
+            )
+
+
 # --------------------------------
 # Correcciones manuales (personales)
 # --------------------------------

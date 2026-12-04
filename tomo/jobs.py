@@ -5,6 +5,8 @@ Programador de tareas de Windows, un cron de Render, etc.).
     python -m tomo.jobs refresh           # actualiza el catálogo de Ivrea
     python -m tomo.jobs refresh --force   # vuelve a leer todo, aunque esté al día
     python -m tomo.jobs status            # estado y fechas del catálogo
+    python -m tomo.jobs notify            # envía avisos por email de próximas salidas
+    python -m tomo.jobs notify --dry-run  # muestra qué avisos enviaría sin mandar mails
 
 Si ya hay una actualización en curso (en la app web o en otro proceso),
 no arranca otra: el candado vive en la base de datos.
@@ -105,6 +107,54 @@ def cmd_refresh(force: bool) -> int:
     return 0
 
 
+def cmd_notify(
+    days_ahead: int,
+    dry_run: bool,
+    refresh_calendar: bool,
+    emails: list[str] | None,
+) -> int:
+
+    from tomo.notifications import run_notifications
+
+    summary = run_notifications(
+        days_ahead=days_ahead,
+        dry_run=dry_run,
+        refresh_calendar=refresh_calendar,
+        only_emails=emails or None,
+    )
+
+    if not summary["locked"]:
+        print("Ya hay otro envío de avisos en curso. No hago nada.")
+        return 0
+
+    if dry_run:
+        print(
+            f"[dry-run] Usuarios revisados: {summary['users_checked']} · "
+            f"avisos pendientes: {summary['events_notified']}"
+        )
+        for preview in summary["previews"]:
+            print()
+            print(f"Para:   {preview['email']}")
+            print(f"Asunto: {preview['subject']}")
+            print(preview["text"].rstrip())
+        return 0
+
+    print(
+        f"Usuarios revisados: {summary['users_checked']} · "
+        f"emails enviados: {summary['emails_sent']} · "
+        f"lanzamientos notificados: {summary['events_notified']}"
+    )
+
+    if summary["errors"]:
+        print()
+        print("Errores:")
+        for err in summary["errors"]:
+            print(f"  - {err}")
+        return 1
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="python -m tomo.jobs")
@@ -114,6 +164,26 @@ def main(argv: list[str] | None = None) -> int:
     refresh.add_argument("--force", action="store_true")
 
     commands.add_parser("status", help="muestra el estado del catálogo")
+
+    notify = commands.add_parser(
+        "notify", help="envía avisos por email de próximas salidas y reediciones"
+    )
+    notify.add_argument(
+        "--days", type=int, default=10,
+        help="ventana de días hacia adelante (por defecto 10)",
+    )
+    notify.add_argument(
+        "--dry-run", action="store_true",
+        help="muestra los correos sin enviarlos ni marcarlos como enviados",
+    )
+    notify.add_argument(
+        "--no-refresh", action="store_true",
+        help="no actualiza el calendario de Ivrea antes de revisar",
+    )
+    notify.add_argument(
+        "--email", action="append", default=[],
+        help="limita el envío a uno o más emails específicos",
+    )
 
     args = parser.parse_args(argv)
 
@@ -125,6 +195,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "refresh":
             return cmd_refresh(args.force)
+
+        if args.command == "notify":
+            return cmd_notify(
+                days_ahead=max(0, args.days),
+                dry_run=args.dry_run,
+                refresh_calendar=not args.no_refresh,
+                emails=args.email,
+            )
 
         return cmd_status()
 
