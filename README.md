@@ -1,3 +1,5 @@
+![Tomo — Biblioteca de manga, catálogo Argentina y lanzamientos](docs/banner.jpg)
+
 # Tomo
 
 Aplicación web full-stack para lectores y coleccionistas de manga en Argentina. A partir de tu exportación de **MyAnimeList**, te permite descubrir mangas en publicación agrupados por revista, cruzar tu lista con el catálogo y calendario de **Ivrea Argentina**, llevar el control visual de tu biblioteca física de tomos y recibir avisos automáticos por email cuando salen tomos nuevos, reediciones o nuevas series de tu lista.
@@ -14,15 +16,21 @@ Aplicación web full-stack para lectores y coleccionistas de manga en Argentina.
 - Busca mangas actualmente en publicación por revista usando la API de Tenrai (compatible con Jikan), excluyendo los que ya leés.
 - Filtros por género y *theme* con contadores globales sin duplicados, ordenamiento por puntuación o actividad reciente del foro, y caché persistida en PostgreSQL (`api_cache`).
 
+![Vista Descubrir de Tomo con filtros de género, temas y mangas por revista](docs/descubrir.png)
+
 ### 2. En Argentina
 - Cruza tu lista de MyAnimeList con el catálogo oficial de **Ivrea Argentina**, las listas comunitarias de MAL de mangas publicados en el país y el calendario de `/proximas/`.
 - Muestra editorial, cantidad de tomos publicados, estado (*En curso*, *Completa*, *Próximamente*) y las próximas salidas (**nuevo tomo**, **edición especial**, **reedición** y **nueva serie**).
 - Permite detectar series nuevas apenas Ivrea las anuncia en `/proximas/` (incluso antes de que exista su ficha completa) y corregir o cargar mangas a mano con prioridad sobre las fuentes automáticas.
 
+![Vista En Argentina de Tomo con próximos lanzamientos, ediciones especiales y reediciones](docs/argentina.png)
+
 ### 3. Mi biblioteca
 - Estantería visual de tus tomos físicos: un clic marca *lo tengo*, dos clics *edición especial* y tres lo desmarca.
 - **Colores de lomo híbridos:** extrae automáticamente el color dominante del borde derecho de cada portada (donde se une el lomo en lectura japonesa) y lo guarda en caché en PostgreSQL, con contraste de texto automático (luminancia WCAG) y selector manual por serie (presets + color libre + vuelta a automático).
 - Sincroniza automáticamente el total de tomos publicados cuando salen novedades.
+
+![Vista Mi biblioteca de Tomo con estantería visual, colores de lomo y ediciones especiales](docs/biblioteca.png)
 
 ### 4. Avisos automáticos por email
 - Job programado en **GitHub Actions** (martes y viernes 09:00 ART) que actualiza el calendario de Ivrea, lo cruza con los mangas de cada usuario y envía un correo HTML + texto plano por SMTP (Gmail).
@@ -103,6 +111,7 @@ Tomo/
 ├── static/
 │   ├── css/style.css          Estilos en modo oscuro
 │   └── js/                    auth.js, script.js (Descubrir), argentina.js
+├── docs/                      Banner y capturas de pantalla del README
 └── tests/                     Pruebas automáticas con pytest
 ```
 
