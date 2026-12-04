@@ -1349,6 +1349,10 @@
         filter: "all",
         query: "",
         saveTimers: {},
+        saveVersions: {},
+        saveDirty: {},
+        saveIncludeTotal: {},
+        savePromises: {},
         loaded: false,
 
         init() {
@@ -1382,6 +1386,8 @@
             hideBox($("libError"));
 
             try {
+                await this.flushAllSaves();
+
                 const data = await api("/api/library");
 
                 this.items = data.items;
@@ -1734,37 +1740,123 @@
         },
 
         // Guarda con una pequeña espera, para juntar varios toques seguidos.
+        // Serializa los PUT por serie e ignora respuestas viejas para que
+        // clics rápidos con latencia de red nunca pisen cambios nuevos.
         save(item, extra = {}) {
-            clearTimeout(this.saveTimers[item.mal_id]);
+            const id = item.mal_id;
 
-            this.saveTimers[item.mal_id] = setTimeout(async () => {
-                try {
+            this.saveVersions[id] = (this.saveVersions[id] || 0) + 1;
+            this.saveDirty[id] = true;
+
+            if ("total" in extra) {
+                this.saveIncludeTotal[id] = true;
+            }
+
+            clearTimeout(this.saveTimers[id]);
+            delete this.saveTimers[id];
+
+            // Si ya hay un PUT en vuelo para esta serie, al terminar vuelve
+            // a enviar el estado más reciente sin pisar nada en paralelo.
+            if (this.savePromises[id]) return;
+
+            this.saveTimers[id] = setTimeout(() => {
+                delete this.saveTimers[id];
+                this.flushSave(id);
+            }, 300);
+        },
+
+        flushSave(id) {
+            if (this.savePromises[id]) return this.savePromises[id];
+            if (!this.saveDirty[id]) return Promise.resolve();
+
+            const run = (async () => {
+                while (this.saveDirty[id]) {
+                    const current = this.items.find(i => i.mal_id === id);
+
+                    if (!current) {
+                        this.saveDirty[id] = false;
+                        this.saveIncludeTotal[id] = false;
+                        return;
+                    }
+
+                    const version = this.saveVersions[id] || 0;
+                    const includeTotal = Boolean(this.saveIncludeTotal[id]);
+
+                    this.saveDirty[id] = false;
+                    this.saveIncludeTotal[id] = false;
+
                     const body = {
-                        owned: item.owned,
-                        special: item.special,
-                        ...("total" in extra ? { total: item.total } : {})
+                        owned: [...current.owned],
+                        special: [...current.special],
+                        ...(includeTotal ? { total: current.total } : {})
                     };
 
-                    const data = await api(`/api/library/${item.mal_id}`, {
-                        method: "PUT",
-                        body
-                    });
+                    try {
+                        const data = await api(`/api/library/${id}`, {
+                            method: "PUT",
+                            body
+                        });
 
-                    Object.assign(item, {
-                        owned: data.item.owned,
-                        special: data.item.special,
-                        total: data.item.total
-                    });
+                        // Solo sincroniza con el servidor si no hubo clics
+                        // nuevos mientras este PUT estaba en viaje.
+                        if (this.saveVersions[id] === version) {
+                            Object.assign(current, {
+                                owned: data.item.owned,
+                                special: data.item.special,
+                                total: data.item.total
+                            });
+                        }
 
-                    hideBox($("libError"));
+                        hideBox($("libError"));
 
-                } catch (error) {
-                    showBox(
-                        $("libError"),
-                        "No se pudo guardar el cambio: " + error.message
-                    );
+                    } catch (error) {
+                        if (!this.items.some(i => i.mal_id === id)) return;
+
+                        if (includeTotal) {
+                            this.saveIncludeTotal[id] = true;
+                        }
+
+                        showBox(
+                            $("libError"),
+                            "No se pudo guardar el cambio: " + error.message
+                        );
+
+                        return;
+                    }
                 }
-            }, 300);
+            })().finally(() => {
+                delete this.savePromises[id];
+
+                // Por si entró un cambio justo al cerrar la promesa.
+                if (this.saveDirty[id] && !this.saveTimers[id]) {
+                    this.flushSave(id);
+                }
+            });
+
+            this.savePromises[id] = run;
+
+            return run;
+        },
+
+        async flushAllSaves() {
+            const ids = new Set(
+                Object.keys(this.saveTimers).map(Number)
+            );
+
+            for (const id of ids) {
+                clearTimeout(this.saveTimers[id]);
+                delete this.saveTimers[id];
+            }
+
+            Object.keys(this.saveDirty).forEach(key => {
+                if (this.saveDirty[key]) ids.add(Number(key));
+            });
+
+            Object.keys(this.savePromises).forEach(key => {
+                if (this.savePromises[key]) ids.add(Number(key));
+            });
+
+            await Promise.all([...ids].map(id => this.flushSave(id)));
         },
 
         async remove(item) {
@@ -1775,8 +1867,20 @@
 
             if (!ok) return;
 
+            const id = item.mal_id;
+
+            clearTimeout(this.saveTimers[id]);
+            delete this.saveTimers[id];
+            this.saveDirty[id] = false;
+            this.saveIncludeTotal[id] = false;
+            this.saveVersions[id] = (this.saveVersions[id] || 0) + 1;
+
             try {
-                await api(`/api/library/${item.mal_id}`, { method: "DELETE" });
+                if (this.savePromises[id]) {
+                    await this.savePromises[id];
+                }
+
+                await api(`/api/library/${id}`, { method: "DELETE" });
 
                 this.items = this.items.filter(i => i.mal_id !== item.mal_id);
 
