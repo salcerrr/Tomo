@@ -59,6 +59,7 @@ class Library:
                 "owned": [],
                 "special": [],
                 "notes": "",
+                "spine_color": None,
             }
 
         else:
@@ -85,6 +86,8 @@ class Library:
         total: Optional[int] = None,
         notes: Optional[str] = None,
         clear_total: bool = False,
+        spine_color: Optional[str] = None,
+        clear_spine_color: bool = False,
     ) -> Optional[dict]:
         """Actualiza los datos de una serie que ya está en la biblioteca."""
 
@@ -116,6 +119,12 @@ class Library:
 
         if notes is not None:
             entry["notes"] = str(notes)[:2000]
+
+        if clear_spine_color:
+            entry["spine_color"] = None
+
+        elif spine_color is not None:
+            entry["spine_color"] = spine_color
 
         store.save_library_entry(user_id, entry)
 

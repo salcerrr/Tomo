@@ -146,3 +146,54 @@ def test_pool_descarta_conexion_caida_y_abre_otra():
         assert conn.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
 
     assert segundo != primero
+
+
+def test_color_de_lomo_manual_y_validacion(user):
+    user.post("/api/library/42", json={"title": "Chainsaw Man"})
+
+    ok = user.put("/api/library/42", json={"spine_color": "#B91C1C"})
+    assert ok.status_code == 200
+    assert ok.get_json()["item"]["spine_color"] == "#b91c1c"
+
+    malo = user.put("/api/library/42", json={"spine_color": "rojo"})
+    assert malo.status_code == 400
+
+    # Vaciar vuelve a modo automático (None).
+    auto = user.put("/api/library/42", json={"spine_color": None})
+    assert auto.status_code == 200
+    assert auto.get_json()["item"]["spine_color"] is None
+
+
+def test_extraccion_de_color_y_proteccion_de_host(monkeypatch, user):
+    from tomo.sources import spine_color
+
+    assert spine_color.is_allowed_cover_url("https://www.ivrea.com.ar/wp-content/uploads/a.jpg")
+    assert spine_color.is_allowed_cover_url("https://cdn.myanimelist.net/images/manga/1.jpg")
+    assert not spine_color.is_allowed_cover_url("http://127.0.0.1/secret.jpg")
+    assert not spine_color.is_allowed_cover_url("https://evil.example/a.jpg")
+
+    url = "https://www.ivrea.com.ar/wp-content/uploads/portada.jpg"
+    user.post("/api/library/99", json={"title": "Kagurabachi", "image": url})
+
+    llamadas = {"n": 0}
+
+    def falso_extractor(target):
+        llamadas["n"] += 1
+        assert target == url
+        return "#1e2028"
+
+    monkeypatch.setattr("tomo.server.fetch_and_extract_color", falso_extractor)
+
+    r1 = user.get("/api/library/spine-color/99")
+    assert r1.status_code == 200
+    assert r1.get_json()["color"] == "#1e2028"
+    assert llamadas["n"] == 1
+
+    # Segunda vez sale de la caché en PostgreSQL sin volver a descargar.
+    r2 = user.get("/api/library/spine-color/99")
+    assert r2.status_code == 200
+    assert r2.get_json()["color"] == "#1e2028"
+    assert llamadas["n"] == 1
+
+    lista = user.get("/api/library").get_json()["items"]
+    assert lista[0]["auto_color"] == "#1e2028"

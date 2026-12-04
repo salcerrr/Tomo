@@ -1343,6 +1343,52 @@
     // MI BIBLIOTECA
     // ============================================================
 
+    const SPINE_PRESETS = [
+        { hex: "#efeee8", label: "Blanco" },
+        { hex: "#dfd3b8", label: "Crema" },
+        { hex: "#1e2028", label: "Negro" },
+        { hex: "#b91c1c", label: "Rojo" },
+        { hex: "#2563eb", label: "Azul" },
+        { hex: "#15803d", label: "Verde" },
+        { hex: "#7c3aed", label: "Violeta" },
+        { hex: "#eab308", label: "Amarillo" }
+    ];
+
+    function hexLuminance(hex) {
+        if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) return 0;
+
+        const r = parseInt(hex.slice(1, 3), 16) / 255;
+        const g = parseInt(hex.slice(3, 5), 16) / 255;
+        const b = parseInt(hex.slice(5, 7), 16) / 255;
+
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    function applySpineTheme(row, item) {
+        const hue = 190 + (item.mal_id * 47) % 150;
+        const color = item.spine_color || item.auto_color || null;
+
+        row.style.setProperty("--hue", String(hue));
+
+        if (!color) {
+            row.classList.remove("has-color");
+            row.style.removeProperty("--spine-bg");
+            row.style.removeProperty("--spine-fg");
+            row.style.removeProperty("--spine-border");
+            return;
+        }
+
+        const light = hexLuminance(color) > 0.52;
+
+        row.classList.add("has-color");
+        row.style.setProperty("--spine-bg", color);
+        row.style.setProperty("--spine-fg", light ? "#161922" : "#f3f5fa");
+        row.style.setProperty(
+            "--spine-border",
+            light ? "rgba(0, 0, 0, 0.26)" : "rgba(255, 255, 255, 0.26)"
+        );
+    }
+
     const Library = {
         items: [],
         stats: { series: 0, volumes: 0, special: 0 },
@@ -1352,13 +1398,22 @@
         saveVersions: {},
         saveDirty: {},
         saveIncludeTotal: {},
+        saveIncludeColor: {},
         savePromises: {},
+        colorLookups: new Set(),
         loaded: false,
 
         init() {
             $("libSearch").addEventListener("input", event => {
                 this.query = event.target.value.trim().toLowerCase();
                 this.render();
+            });
+
+            // Cierra los selectores de color abiertos al hacer clic afuera.
+            document.addEventListener("click", event => {
+                document.querySelectorAll(".spine-picker[open]").forEach(menu => {
+                    if (!menu.contains(event.target)) menu.open = false;
+                });
             });
 
             this.refreshCount();
@@ -1521,6 +1576,48 @@
             visible.forEach(item => list.appendChild(this.shelf(item)));
 
             fillCovers(visible);
+            this.fillSpineColors(visible);
+        },
+
+        async fillSpineColors(items) {
+            const pending = items.filter(
+                item =>
+                    !item.spine_color &&
+                    !item.auto_color &&
+                    item.image &&
+                    !this.colorLookups.has(item.mal_id)
+            );
+
+            for (const item of pending) {
+                this.colorLookups.add(item.mal_id);
+
+                try {
+                    const data = await api(
+                        `/api/library/spine-color/${item.mal_id}`
+                    );
+
+                    if (!data.color) continue;
+
+                    item.auto_color = data.color;
+
+                    const card = document.querySelector(
+                        `.shelf-card[data-id="${item.mal_id}"]`
+                    );
+
+                    if (!card) continue;
+
+                    const row = card.querySelector(".spines");
+                    if (row) applySpineTheme(row, item);
+
+                    const chip = card.querySelector(".spine-chip");
+                    if (chip && !item.spine_color) {
+                        chip.style.setProperty("--chip-bg", data.color);
+                    }
+
+                } catch {
+                    /* si falla una portada, queda el tono por defecto */
+                }
+            }
         },
 
         // ---- Una serie y su estante de tomos
@@ -1587,7 +1684,7 @@
         spines(item) {
             const row = el("div", "spines");
 
-            row.style.setProperty("--hue", String(190 + (item.mal_id * 47) % 150));
+            applySpineTheme(row, item);
 
             const count = this.shown(item);
 
@@ -1636,8 +1733,96 @@
             return row;
         },
 
+        colorPicker(item) {
+            const picker = el("details", "spine-picker");
+            const activeColor = item.spine_color || item.auto_color || null;
+            const hue = 190 + (item.mal_id * 47) % 150;
+
+            const trigger = el("summary", "spine-picker-trigger");
+            const chip = el("span", "spine-chip");
+
+            chip.style.setProperty("--hue", String(hue));
+            if (activeColor) {
+                chip.style.setProperty("--chip-bg", activeColor);
+            }
+
+            trigger.title = item.spine_color
+                ? "Color del lomo elegido a mano"
+                : item.auto_color
+                    ? "Color del lomo tomado de la portada"
+                    : "Color automático del lomo";
+
+            trigger.appendChild(chip);
+            trigger.appendChild(el("span", "", "Color del lomo"));
+            picker.appendChild(trigger);
+
+            const menu = el("div", "spine-picker-menu");
+            const swatches = el("div", "spine-swatches");
+
+            const applyChoice = hex => {
+                item.spine_color = hex;
+                picker.open = false;
+                this.rerender(item);
+                this.save(item, { spine_color: hex });
+
+                if (!hex && !item.auto_color && item.image) {
+                    this.fillSpineColors([item]);
+                }
+            };
+
+            SPINE_PRESETS.forEach(preset => {
+                const btn = el("button", "spine-swatch");
+
+                btn.type = "button";
+                btn.style.background = preset.hex;
+                btn.title = preset.label;
+                btn.setAttribute("aria-label", `Color de lomo: ${preset.label}`);
+
+                if (item.spine_color === preset.hex) {
+                    btn.classList.add("is-active");
+                }
+
+                btn.addEventListener("click", () => applyChoice(preset.hex));
+                swatches.appendChild(btn);
+            });
+
+            menu.appendChild(swatches);
+
+            const actions = el("div", "spine-picker-actions");
+
+            const customLabel = el("label", "spine-custom-btn");
+            const colorInput = document.createElement("input");
+
+            colorInput.type = "color";
+            colorInput.value = activeColor || "#4e5d8c";
+            colorInput.setAttribute("aria-label", "Elegir color personalizado");
+
+            colorInput.addEventListener("change", () => {
+                applyChoice(colorInput.value.toLowerCase());
+            });
+
+            customLabel.appendChild(colorInput);
+            customLabel.appendChild(el("span", "", "Otro"));
+            actions.appendChild(customLabel);
+
+            const autoBtn = el("button", "btn btn-quiet btn-small", "Auto");
+
+            autoBtn.type = "button";
+            autoBtn.disabled = !item.spine_color;
+            autoBtn.title = "Volver al color automático de la portada";
+
+            autoBtn.addEventListener("click", () => applyChoice(null));
+            actions.appendChild(autoBtn);
+
+            menu.appendChild(actions);
+            picker.appendChild(menu);
+
+            return picker;
+        },
+
         footer(item) {
             const foot = el("div", "shelf-foot");
+            const controls = el("div", "shelf-controls");
 
             const field = el("label", "shelf-total");
 
@@ -1673,7 +1858,9 @@
             });
 
             field.appendChild(input);
-            foot.appendChild(field);
+            controls.appendChild(field);
+            controls.appendChild(this.colorPicker(item));
+            foot.appendChild(controls);
 
             const buttons = el("div", "shelf-buttons");
 
@@ -1752,6 +1939,10 @@
                 this.saveIncludeTotal[id] = true;
             }
 
+            if ("spine_color" in extra) {
+                this.saveIncludeColor[id] = true;
+            }
+
             clearTimeout(this.saveTimers[id]);
             delete this.saveTimers[id];
 
@@ -1776,19 +1967,23 @@
                     if (!current) {
                         this.saveDirty[id] = false;
                         this.saveIncludeTotal[id] = false;
+                        this.saveIncludeColor[id] = false;
                         return;
                     }
 
                     const version = this.saveVersions[id] || 0;
                     const includeTotal = Boolean(this.saveIncludeTotal[id]);
+                    const includeColor = Boolean(this.saveIncludeColor[id]);
 
                     this.saveDirty[id] = false;
                     this.saveIncludeTotal[id] = false;
+                    this.saveIncludeColor[id] = false;
 
                     const body = {
                         owned: [...current.owned],
                         special: [...current.special],
-                        ...(includeTotal ? { total: current.total } : {})
+                        ...(includeTotal ? { total: current.total } : {}),
+                        ...(includeColor ? { spine_color: current.spine_color } : {})
                     };
 
                     try {
@@ -1803,7 +1998,9 @@
                             Object.assign(current, {
                                 owned: data.item.owned,
                                 special: data.item.special,
-                                total: data.item.total
+                                total: data.item.total,
+                                spine_color: data.item.spine_color,
+                                auto_color: data.item.auto_color
                             });
                         }
 
@@ -1814,6 +2011,10 @@
 
                         if (includeTotal) {
                             this.saveIncludeTotal[id] = true;
+                        }
+
+                        if (includeColor) {
+                            this.saveIncludeColor[id] = true;
                         }
 
                         showBox(
@@ -1873,6 +2074,7 @@
             delete this.saveTimers[id];
             this.saveDirty[id] = false;
             this.saveIncludeTotal[id] = false;
+            this.saveIncludeColor[id] = false;
             this.saveVersions[id] = (this.saveVersions[id] || 0) + 1;
 
             try {

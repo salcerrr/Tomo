@@ -39,6 +39,11 @@ from tomo.sources.jikan_client import (
 )
 
 from tomo.sources.argentina_catalog import argentina_catalog
+from tomo.sources.spine_color import (
+    clean_hex_color,
+    fetch_and_extract_color,
+    is_allowed_cover_url,
+)
 
 from tomo.library import library
 from tomo.config import BASE_DIR
@@ -1236,7 +1241,7 @@ def argentina_hide(mal_id):
 # --------------------------------
 
 
-def library_item(entry, manual=None):
+def library_item(entry, manual=None, cover_colors=None):
 
     if manual is None:
         manual = store.load_manual(user_id())
@@ -1248,15 +1253,24 @@ def library_item(entry, manual=None):
     ) or {}
 
     published = info.get("volumes_ar")
+    image = entry.get("image") or info.get("image")
+
+    auto_color = None
+    if image:
+        if cover_colors is not None:
+            auto_color = cover_colors.get(image) or None
+        else:
+            auto_color = store.get_cover_color(image) or None
 
     return {
         **entry,
         "title": entry.get("title") or info.get("title") or "",
-        "image": entry.get("image") or info.get("image"),
+        "image": image,
         "publisher": info.get("publisher"),
         "ar_status": info.get("ar_status"),
         "published": published,
-        "url": info.get("url")
+        "url": info.get("url"),
+        "auto_color": auto_color,
     }
 
 
@@ -1267,10 +1281,24 @@ def library_list():
     uid = user_id()
 
     manual = store.load_manual(uid)
+    entries = library.all_entries(uid)
+
+    resolved_images = []
+    for entry in entries:
+        info = argentina_catalog.resolve(
+            entry["mal_id"],
+            [entry.get("title")],
+            manual
+        ) or {}
+        img = entry.get("image") or info.get("image")
+        if img:
+            resolved_images.append(img)
+
+    cover_colors = store.get_cover_colors(resolved_images)
 
     items = [
-        library_item(entry, manual)
-        for entry in library.all_entries(uid)
+        library_item(entry, manual, cover_colors)
+        for entry in entries
     ]
 
     items.sort(key=lambda item: (item.get("title") or "").lower())
@@ -1280,6 +1308,53 @@ def library_list():
         "stats": library.stats(uid),
         "items": items
     })
+
+
+@app.route("/api/library/spine-color/<int:mal_id>")
+@login_required
+def library_spine_color(mal_id):
+    """Extrae y guarda en caché el color de borde de la portada de una serie."""
+
+    uid = user_id()
+    entry = library.get(uid, mal_id)
+
+    if entry is None:
+        return jsonify({
+            "ok": False,
+            "error": "Esa serie no está en tu biblioteca."
+        }), 404
+
+    manual = store.load_manual(uid)
+    info = argentina_catalog.resolve(
+        mal_id,
+        [entry.get("title")],
+        manual
+    ) or {}
+
+    image = (
+        entry.get("image")
+        or info.get("image")
+        or argentina_catalog.covers.get(mal_id)
+    )
+
+    if not image:
+        return jsonify({"ok": True, "color": None})
+
+    cached = store.get_cover_color(image)
+
+    if cached is not None:
+        return jsonify({"ok": True, "color": cached or None})
+
+    if not is_allowed_cover_url(image):
+        store.set_cover_color(image, "")
+        return jsonify({"ok": True, "color": None})
+
+    color = fetch_and_extract_color(image)
+
+    if color:
+        store.set_cover_color(image, color)
+
+    return jsonify({"ok": True, "color": color})
 
 
 @app.route("/api/library/<int:mal_id>", methods=["POST"])
@@ -1343,6 +1418,24 @@ def library_update(mal_id):
             "error": "Los tomos tienen que ser números enteros."
         }), 400
 
+    spine_color = None
+    clear_spine_color = False
+
+    if "spine_color" in body:
+
+        try:
+            cleaned = clean_hex_color(body["spine_color"])
+        except ValueError as error:
+            return jsonify({
+                "ok": False,
+                "error": str(error)
+            }), 400
+
+        if cleaned is None:
+            clear_spine_color = True
+        else:
+            spine_color = cleaned
+
     entry = library.update(
         user_id(),
         mal_id,
@@ -1350,7 +1443,9 @@ def library_update(mal_id):
         special=special,
         total=total,
         notes=body.get("notes"),
-        clear_total=clear_total
+        clear_total=clear_total,
+        spine_color=spine_color,
+        clear_spine_color=clear_spine_color,
     )
 
     if entry is None:

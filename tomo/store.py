@@ -297,6 +297,51 @@ def set_cover(mal_id: int, url: Optional[str]) -> None:
         )
 
 
+def get_cover_color(url: str) -> Optional[str]:
+
+    with db.connection() as conn:
+
+        row = conn.execute(
+            "SELECT color FROM cover_colors WHERE url = %s",
+            (url,)
+        ).fetchone()
+
+    return row["color"] if row else None
+
+
+def get_cover_colors(urls: list[str]) -> dict[str, str]:
+
+    unique = sorted({url for url in urls if url})
+
+    if not unique:
+        return {}
+
+    with db.connection() as conn:
+
+        rows = conn.execute(
+            "SELECT url, color FROM cover_colors WHERE url = ANY(%s::text[])",
+            (unique,)
+        ).fetchall()
+
+    return {row["url"]: row["color"] for row in rows}
+
+
+def set_cover_color(url: str, color: Optional[str]) -> None:
+
+    with db.connection() as conn:
+
+        conn.execute(
+            """
+            INSERT INTO cover_colors (url, color, updated_at)
+            VALUES (%s, %s, now())
+            ON CONFLICT (url) DO UPDATE SET
+                color = EXCLUDED.color,
+                updated_at = now()
+            """,
+            (url, color or "")
+        )
+
+
 # --------------------------------
 # Estado de la actualización del catálogo
 # --------------------------------
@@ -525,7 +570,7 @@ def load_library(user_id: int, mal_id: Optional[int] = None) -> dict[int, dict]:
     with db.connection() as conn:
 
         series = conn.execute(
-            "SELECT mal_id, title, image, total, notes "
+            "SELECT mal_id, title, image, total, notes, spine_color "
             "FROM library_series WHERE user_id = %s " + only[0] +
             " ORDER BY created_at, mal_id",
             (int(user_id), *only[1])
@@ -547,6 +592,7 @@ def load_library(user_id: int, mal_id: Optional[int] = None) -> dict[int, dict]:
             "owned": [],
             "special": [],
             "notes": row["notes"] or "",
+            "spine_color": row["spine_color"],
         }
         for row in series
     }
@@ -578,13 +624,16 @@ def upsert_library_entry(conn, user_id: int, entry: dict) -> None:
 
     conn.execute(
         """
-        INSERT INTO library_series (user_id, mal_id, title, image, total, notes)
-        VALUES (%s, %s, %s, %s, %s, %s)
+        INSERT INTO library_series (
+            user_id, mal_id, title, image, total, notes, spine_color
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (user_id, mal_id) DO UPDATE SET
             title = EXCLUDED.title,
             image = EXCLUDED.image,
             total = EXCLUDED.total,
             notes = EXCLUDED.notes,
+            spine_color = EXCLUDED.spine_color,
             updated_at = now()
         """,
         (
@@ -594,6 +643,7 @@ def upsert_library_entry(conn, user_id: int, entry: dict) -> None:
             entry.get("image"),
             total if isinstance(total, int) and total > 0 else None,
             entry.get("notes") or "",
+            entry.get("spine_color") or None,
         )
     )
 
