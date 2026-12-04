@@ -34,12 +34,14 @@ _KIND_LABELS = {
     "tomo": "Nuevo tomo",
     "especial": "Edición especial",
     "reedicion": "Reedición",
+    "anuncio": "Nueva serie en Argentina",
 }
 
 _KIND_COLORS = {
     "tomo": "#6366f1",
     "especial": "#d97706",
     "reedicion": "#0d9488",
+    "anuncio": "#db2777",
 }
 
 
@@ -138,16 +140,28 @@ def collect_upcoming_for_user(
 
         for ev in info.get("upcoming") or []:
 
-            days_left = ev.get("days_left")
-            if days_left is None or days_left < 0 or days_left > days_ahead:
-                continue
-
             kind = str(ev.get("kind") or "tomo")
             volume = int(ev.get("volume") or 0)
             rel_date = str(ev.get("date") or "")
 
             if volume <= 0 or not rel_date:
                 continue
+
+            days_left = ev.get("days_left")
+            is_new_series_announcement = (
+                days_left is None
+                and kind != "reedicion"
+                and (bool(ev.get("new")) or volume == 1)
+            )
+
+            if is_new_series_announcement:
+                notify_kind = "anuncio"
+                notify_date = rel_date[:7]
+            else:
+                if days_left is None or days_left < 0 or days_left > days_ahead:
+                    continue
+                notify_kind = kind
+                notify_date = rel_date
 
             # Si el usuario ya marcó ese tomo como suyo en Mi biblioteca,
             # no hace falta avisarle (salvo edición especial que no tenga).
@@ -157,7 +171,7 @@ def collect_upcoming_for_user(
             elif volume in owned_vols:
                 continue
 
-            key = (mal_id, kind, volume, rel_date)
+            key = (mal_id, notify_kind, volume, notify_date)
             if key in sent or key in seen_keys:
                 continue
 
@@ -166,19 +180,26 @@ def collect_upcoming_for_user(
             events.append({
                 "mal_id": mal_id,
                 "title": title,
-                "kind": kind,
+                "kind": notify_kind,
                 "volume": volume,
                 "edition": ev.get("edition"),
-                "date": rel_date,
+                "date": notify_date,
                 "date_label": ev.get("date_label") or rel_date,
                 "days_left": days_left,
                 "last": bool(ev.get("last")),
-                "new": bool(ev.get("new")),
+                "new": bool(ev.get("new")) or is_new_series_announcement,
                 "url": info.get("url"),
                 "in_library": bool(meta.get("in_library")),
             })
 
-    events.sort(key=lambda e: (e["date"], e["title"].lower(), e["volume"]))
+    events.sort(
+        key=lambda e: (
+            e["days_left"] is None,
+            e["date"],
+            e["title"].lower(),
+            e["volume"],
+        )
+    )
 
     return events
 
@@ -190,13 +211,15 @@ def _kind_label(event: dict[str, Any]) -> str:
         return f"{base} ({event['edition']})"
     if event.get("last"):
         return f"{base} · último tomo"
-    if event.get("new"):
+    if event.get("new") and event["kind"] != "anuncio":
         return f"{base} · serie nueva"
     return base
 
 
-def _when_text(days_left: int, date_label: str) -> str:
+def _when_text(days_left: Optional[int], date_label: str) -> str:
 
+    if days_left is None:
+        return f"Anunciado para {date_label}"
     if days_left == 0:
         return f"Hoy ({date_label})"
     if days_left == 1:

@@ -174,3 +174,73 @@ def test_render_email_escapa_html():
     assert "&lt;script&gt;" in html_body
     assert "Manga &lt;Especial&gt;" in html_body
     assert "https://tomo-66x2.onrender.com" in html_body
+
+
+def test_detecta_serie_nueva_en_calendario_sin_ficha_ivrea(register, catalog, mal_xml):
+    hoy = date.today()
+    proximo_mes = (hoy.replace(day=1) + timedelta(days=35)).replace(day=1)
+    dia_exacto = (hoy + timedelta(days=4)).isoformat()
+
+    # Solo cargamos el calendario (ivrea_titles vacío): Dandadan #1 recién
+    # anunciado con mes, y Kagurabachi #14 con solo mes (no debería avisar).
+    store.save_calendar([
+        {
+            "title": "Dandadan",
+            "slug": "dandadan",
+            "volume": 1,
+            "kind": "tomo",
+            "date": proximo_mes.isoformat(),
+            "precision": "month",
+            "new": True,
+        },
+        {
+            "title": "Kagurabachi",
+            "slug": "kagurabachi",
+            "volume": 14,
+            "kind": "tomo",
+            "date": proximo_mes.isoformat(),
+            "precision": "month",
+            "new": False,
+        },
+    ], 100.0)
+    catalog.load()
+
+    cliente = register("nuevo@test.com", name="Santi")
+    uid = cliente.user["id"]
+    store.save_mal_export(uid, "lector", 2, mal_xml)
+
+    # 1. Se detecta Dandadan #1 como anuncio mensual aunque no exista en ivrea_titles.
+    resuelto = catalog.resolve(11, ["Dandadan"])
+    assert resuelto is not None
+    assert resuelto["ar_status"] == "Próximamente"
+    assert resuelto["sources"] == ["calendar"]
+
+    eventos = notifications.collect_upcoming_for_user(uid, days_ahead=10)
+    assert [(e["mal_id"], e["kind"], e["volume"], e["days_left"]) for e in eventos] == [
+        (11, "anuncio", 1, None),
+    ]
+
+    # Se registra el anuncio mensual como enviado.
+    store.record_sent_notifications(
+        uid, [(11, "anuncio", 1, proximo_mes.isoformat()[:7])]
+    )
+    assert notifications.collect_upcoming_for_user(uid, days_ahead=10) == []
+
+    # 2. Cuando Ivrea le pone día exacto, vuelve a avisar la salida concreta.
+    store.save_calendar([
+        {
+            "title": "Dandadan",
+            "slug": "dandadan",
+            "volume": 1,
+            "kind": "tomo",
+            "date": dia_exacto,
+            "precision": "day",
+            "new": True,
+        },
+    ], 200.0)
+    catalog.load()
+
+    eventos_dia = notifications.collect_upcoming_for_user(uid, days_ahead=10)
+    assert [(e["mal_id"], e["kind"], e["volume"], e["days_left"]) for e in eventos_dia] == [
+        (11, "tomo", 1, 4),
+    ]

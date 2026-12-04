@@ -756,6 +756,7 @@ class ArgentinaCatalog:
         self._background: list[threading.Thread] = []
 
         self._calendar_index: dict[str, list[dict]] = {}
+        self._calendar_by_title: dict[str, list[dict]] = {}
 
         self._ivrea_index: dict[str, Optional[str]] = {}
 
@@ -1411,9 +1412,14 @@ class ArgentinaCatalog:
                 self._calendar_busy = False
 
     def _rebuild_calendar_index(self) -> None:
-        """slug de Ivrea -> lanzamientos del calendario de esa serie."""
+        """
+        Indexa lanzamientos del calendario por slug de Ivrea y por título
+        normalizado (esto último permite detectar series nuevas anunciadas en
+        /proximas/ aunque todavía no exista su ficha en ivrea_titles).
+        """
 
         index: dict[str, list[dict]] = {}
+        by_title: dict[str, list[dict]] = {}
 
         for event in self.calendar:
 
@@ -1422,11 +1428,12 @@ class ArgentinaCatalog:
             # El título del encabezado es más confiable que el enlace.
             for key in title_keys(event.get("title")):
 
-                found = self._ivrea_index.get(key)
+                by_title.setdefault(key, []).append(event)
 
-                if found:
-                    slug = found
-                    break
+                if slug is None:
+                    found = self._ivrea_index.get(key)
+                    if found:
+                        slug = found
 
             slug = slug or (event.get("slug") or None)
 
@@ -1434,6 +1441,7 @@ class ArgentinaCatalog:
                 index.setdefault(slug, []).append(event)
 
         self._calendar_index = index
+        self._calendar_by_title = by_title
 
     def released_volume(self, slug: Optional[str]) -> Optional[int]:
         """Tomo más alto del calendario con fecha de hoy o anterior."""
@@ -1511,20 +1519,23 @@ class ArgentinaCatalog:
                 self._rebuild_ivrea_index()
                 self._save_ivrea()
 
-    def upcoming_for(self, slug: Optional[str], limit: int = 8) -> list[dict]:
-        """Próximas salidas (tomos, ediciones especiales y reediciones)."""
-
-        if not slug:
-            return []
+    def _format_upcoming(self, events: list[dict], limit: int = 8) -> list[dict]:
 
         today = date.today()
-
-        with self.lock:
-            events = list(self._calendar_index.get(slug, []))
-
         result = []
+        seen: set[tuple] = set()
 
         for event in events:
+
+            dedup_key = (
+                normalize_title(event.get("title")),
+                event.get("volume"),
+                event.get("kind"),
+                event.get("date"),
+            )
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
 
             try:
                 when = date.fromisoformat(event["date"])
@@ -1554,13 +1565,41 @@ class ArgentinaCatalog:
                 "volume": event["volume"],
                 "edition": event.get("edition"),
                 "date": event["date"],
-                "date_label": format_date_es(event["date"], event["precision"]),
+                "precision": event.get("precision") or "day",
+                "date_label": format_date_es(event["date"], event.get("precision") or "day"),
                 "days_left": None if month_only else (when - today).days,
                 "last": bool(event.get("last")),
                 "new": bool(event.get("new")),
+                "slug": event.get("slug") or None,
             })
 
         return items
+
+    def upcoming_for(self, slug: Optional[str], limit: int = 8) -> list[dict]:
+        """Próximas salidas (tomos, ediciones especiales y reediciones)."""
+
+        if not slug:
+            return []
+
+        with self.lock:
+            events = list(self._calendar_index.get(slug, []))
+
+        return self._format_upcoming(events, limit=limit)
+
+    def upcoming_for_titles(
+        self, titles: Optional[list[str]], limit: int = 8
+    ) -> list[dict]:
+        """Próximas salidas buscadas directamente por título en el calendario."""
+
+        if not titles:
+            return []
+
+        with self.lock:
+            events: list[dict] = []
+            for key in title_keys(*titles):
+                events.extend(self._calendar_by_title.get(key, ()))
+
+        return self._format_upcoming(events, limit=limit)
 
     # ---- Ivrea
 
@@ -1838,7 +1877,32 @@ class ArgentinaCatalog:
                         self.links[mal_id] = slug
 
             if not stack and not ivrea:
-                return None
+
+                # Serie nueva anunciada en /proximas/ antes de existir su ficha.
+                cal_upcoming = self.upcoming_for_titles(titles)
+
+                if not cal_upcoming:
+                    return None
+
+                cal_slug = next(
+                    (ev.get("slug") for ev in cal_upcoming if ev.get("slug")),
+                    None,
+                )
+
+                return {
+                    "upcoming": cal_upcoming,
+                    "mal_id": mal_id,
+                    "title": (titles or [""])[0],
+                    "publisher": "Ivrea",
+                    "volumes_ar": None,
+                    "ar_status": "Próximamente",
+                    "image": self.covers.get(mal_id) or None,
+                    "url": (
+                        f"{IVREA_BASE}/titulo/{cal_slug}/"
+                        if cal_slug else f"{IVREA_BASE}/proximas/"
+                    ),
+                    "sources": ["calendar"],
+                }
 
             sources = []
 
@@ -1868,8 +1932,13 @@ class ArgentinaCatalog:
             if released and (volumes is None or released > volumes):
                 volumes = released
 
+            upcoming = (
+                self.upcoming_for((ivrea or {}).get("slug"))
+                or self.upcoming_for_titles(titles)
+            )
+
             return {
-                "upcoming": self.upcoming_for((ivrea or {}).get("slug")),
+                "upcoming": upcoming,
                 "mal_id": mal_id,
                 "title": (
                     (stack or {}).get("title")
