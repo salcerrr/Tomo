@@ -133,3 +133,16 @@ def test_error_de_base_en_api_devuelve_json_503(monkeypatch, new_client):
     assert data is not None
     assert data["ok"] is False
     assert "base de datos" in data["error"].lower()
+
+
+def test_pool_descarta_conexion_caida_y_abre_otra():
+    with db.connection() as conn:
+        primero = conn.info.backend_pid
+        # Simula que el servidor (p. ej. Neon al suspender) corta la conexión.
+        conn.close()
+
+    with db.connection() as conn:
+        segundo = conn.info.backend_pid
+        assert conn.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
+
+    assert segundo != primero

@@ -14,6 +14,11 @@ bind = f"0.0.0.0:{os.environ.get('PORT', '8000')}"
 
 workers = 1
 threads = int(os.environ.get("WEB_THREADS", "8"))
+preload_app = False
+
+# Evita el hilo de control_socket de Gunicorn 25+, que puede interferir con
+# fork() y locks internos al iniciar el worker.
+control_socket_disable = True
 
 # Subir una lista o leer fichas puede tardar; el límite evita pedidos colgados.
 timeout = 120

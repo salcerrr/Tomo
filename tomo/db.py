@@ -3,7 +3,8 @@ Conexión a PostgreSQL y migraciones del esquema.
 
 - Un pool de conexiones compartido por toda la app (Flask atiende cada
   pedido en un hilo distinto y las búsquedas largas corren en hilos de
-  fondo).
+  fondo). No usa hilos de mantenimiento en segundo plano para evitar
+  bloqueos con servidores WSGI prefork y bases serverless (Neon).
 - Las migraciones son archivos SQL numerados en migrations/. Se aplican
   una sola vez, en orden, al iniciar la app.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import re
 import threading
 import time
@@ -19,8 +21,8 @@ from contextlib import contextmanager
 from typing import Any
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool, PoolTimeout
 
 from tomo.config import DATABASE_URL, MIGRATIONS_DIR
 
@@ -33,15 +35,15 @@ STARTUP_WAIT_SECONDS = 30
 # Tiempos del pool ajustados para bases serverless (Neon suspende tras 5 min
 # sin actividad y los NAT/proxies cortan sockets inactivos silenciosamente).
 CONNECT_TIMEOUT_SECONDS = 10
+POOL_MAX_SIZE = 10
 POOL_TIMEOUT_SECONDS = 25
 POOL_MAX_IDLE_SECONDS = 180
 POOL_MAX_LIFETIME_SECONDS = 1800
-POOL_RECONNECT_TIMEOUT_SECONDS = 60
 
 # Número arbitrario para que dos procesos no migren a la vez.
 _MIGRATION_LOCK_ID = 727274
 
-_pool: ConnectionPool[Any] | None = None
+_pool: _SimplePool | None = None
 _pool_lock = threading.Lock()
 
 _ready = False
@@ -49,6 +51,14 @@ _ready_lock = threading.Lock()
 
 
 class DatabaseError(Exception):
+    pass
+
+
+class _PoolTimeout(Exception):
+    pass
+
+
+class _ConnectError(Exception):
     pass
 
 
@@ -63,6 +73,244 @@ def _is_local_database() -> bool:
         host in DATABASE_URL
         for host in ("@localhost", "@127.0.0.1", "@[::1]", "@db:")
     )
+
+
+def _close_quietly(conn: psycopg.Connection[Any]) -> None:
+
+    try:
+        if not conn.closed:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _is_connection_alive(conn: psycopg.Connection[Any]) -> bool:
+    """Verifica rápidamente que una conexión reutilizada siga viva."""
+
+    if conn.closed:
+        return False
+
+    try:
+
+        if conn.autocommit:
+            conn.execute("")
+        else:
+            conn.autocommit = True
+            try:
+                conn.execute("")
+            finally:
+                conn.autocommit = False
+
+        return True
+
+    except Exception:
+        return False
+
+
+class _SimplePool:
+    """
+    Pool LIFO acotado sin hilos de fondo.
+
+    - Reutiliza conexiones calientes mientras estén sanas y por debajo de
+      max_idle / max_lifetime.
+    - Abre conexiones directamente en el hilo que las pide (inmune a
+      fork() y a hilos de mantenimiento trabados).
+    - Limita la concurrencia con un semáforo acotado.
+    """
+
+    def __init__(
+        self,
+        conninfo: str,
+        *,
+        max_size: int = POOL_MAX_SIZE,
+        max_idle: float = POOL_MAX_IDLE_SECONDS,
+        max_lifetime: float = POOL_MAX_LIFETIME_SECONDS,
+        connect_timeout: int = CONNECT_TIMEOUT_SECONDS,
+    ) -> None:
+
+        self._conninfo = conninfo
+        self._max_size = max_size
+        self._max_idle = max_idle
+        self._max_lifetime = max_lifetime
+        self._connect_timeout = connect_timeout
+
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(max_size)
+        self._idle: list[tuple[psycopg.Connection[Any], float, float]] = []
+        self._closed = False
+
+        self._in_use = 0
+        self._opened = 0
+        self._reused = 0
+        self._discarded = 0
+
+    @property
+    def pid(self) -> int:
+        return self._pid
+
+    def _open_connection(self) -> psycopg.Connection[Any]:
+
+        last_error: Exception | None = None
+
+        for attempt in range(2):
+
+            try:
+
+                conn = psycopg.connect(
+                    self._conninfo,
+                    row_factory=dict_row,
+                    connect_timeout=self._connect_timeout,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3,
+                )
+
+                with self._lock:
+                    self._opened += 1
+
+                return conn
+
+            except psycopg.OperationalError as error:
+
+                last_error = error
+                detail = str(error).strip().splitlines()[-1]
+
+                log.warning(
+                    "Error conectando a PostgreSQL (intento %s/2): %s",
+                    attempt + 1,
+                    detail,
+                )
+
+                if attempt == 0:
+                    time.sleep(1)
+
+        raise _ConnectError(str(last_error)) from last_error
+
+    def _checkout(self) -> tuple[psycopg.Connection[Any], float]:
+
+        while True:
+
+            candidate = None
+
+            with self._lock:
+                if self._idle:
+                    candidate = self._idle.pop()
+
+            if candidate is None:
+                return self._open_connection(), time.monotonic()
+
+            conn, created_at, last_used = candidate
+            now = time.monotonic()
+
+            expired = (
+                now - last_used > self._max_idle
+                or now - created_at > self._max_lifetime
+            )
+
+            if not expired and _is_connection_alive(conn):
+                with self._lock:
+                    self._reused += 1
+                return conn, created_at
+
+            _close_quietly(conn)
+
+            with self._lock:
+                self._discarded += 1
+
+    def _checkin(self, conn: psycopg.Connection[Any], created_at: float) -> None:
+
+        now = time.monotonic()
+
+        reusable = (
+            not self._closed
+            and not conn.closed
+            and not conn.autocommit
+            and conn.pgconn.transaction_status == TransactionStatus.IDLE
+            and now - created_at <= self._max_lifetime
+        )
+
+        if reusable:
+            with self._lock:
+                if not self._closed:
+                    self._idle.append((conn, created_at, now))
+                    return
+
+        _close_quietly(conn)
+
+        with self._lock:
+            self._discarded += 1
+
+    @contextmanager
+    def connection(self, timeout: float = POOL_TIMEOUT_SECONDS):
+
+        if not self._slots.acquire(timeout=timeout):
+            raise _PoolTimeout(f"sin conexión disponible tras {timeout:.1f} s")
+
+        with self._lock:
+            self._in_use += 1
+
+        conn: psycopg.Connection[Any] | None = None
+        created_at = 0.0
+
+        try:
+
+            conn, created_at = self._checkout()
+
+            try:
+                yield conn
+
+            except BaseException:
+
+                if not conn.closed:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        _close_quietly(conn)
+
+                raise
+
+            else:
+
+                if (
+                    not conn.closed
+                    and conn.pgconn.transaction_status != TransactionStatus.IDLE
+                ):
+                    conn.commit()
+
+        finally:
+
+            if conn is not None:
+                self._checkin(conn, created_at)
+
+            with self._lock:
+                self._in_use -= 1
+
+            self._slots.release()
+
+    def get_stats(self) -> dict[str, int]:
+
+        with self._lock:
+            return {
+                "pid": self._pid,
+                "max_size": self._max_size,
+                "idle": len(self._idle),
+                "in_use": self._in_use,
+                "opened": self._opened,
+                "reused": self._reused,
+                "discarded": self._discarded,
+            }
+
+    def close(self) -> None:
+
+        with self._lock:
+            self._closed = True
+            conns = [conn for conn, _, _ in self._idle]
+            self._idle.clear()
+
+        for conn in conns:
+            _close_quietly(conn)
 
 
 def wait_for_database(seconds: float = STARTUP_WAIT_SECONDS) -> None:
@@ -108,39 +356,20 @@ def wait_for_database(seconds: float = STARTUP_WAIT_SECONDS) -> None:
     )
 
 
-def get_pool() -> ConnectionPool[Any]:
+def get_pool() -> _SimplePool:
 
     global _pool
 
-    if _pool is None:
+    current_pid = os.getpid()
+
+    if _pool is None or _pool.pid != current_pid:
 
         with _pool_lock:
 
-            if _pool is None:
+            if _pool is None or _pool.pid != current_pid:
 
-                pool: ConnectionPool[Any] = ConnectionPool(
-                    DATABASE_URL,
-                    min_size=0,
-                    max_size=10,
-                    max_idle=POOL_MAX_IDLE_SECONDS,
-                    max_lifetime=POOL_MAX_LIFETIME_SECONDS,
-                    reconnect_timeout=POOL_RECONNECT_TIMEOUT_SECONDS,
-                    kwargs={
-                        "row_factory": dict_row,
-                        "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-                        "keepalives": 1,
-                        "keepalives_idle": 30,
-                        "keepalives_interval": 10,
-                        "keepalives_count": 3,
-                    },
-                    check=ConnectionPool.check_connection,
-                    open=False,
-                )
+                pool = _SimplePool(DATABASE_URL)
 
-                pool.open()
-
-                # Cerrar el pool al salir evita el aviso de Python al
-                # apagar la app con Ctrl+C.
                 atexit.register(close)
 
                 _pool = pool
@@ -164,7 +393,7 @@ def connection():
         with pool.connection(timeout=POOL_TIMEOUT_SECONDS) as conn:
             yield conn
 
-    except PoolTimeout:
+    except _PoolTimeout:
 
         log.error(
             "PoolTimeout en PostgreSQL (stats=%s)",
@@ -183,6 +412,22 @@ def connection():
             "PostgreSQL no respondió a tiempo.\n"
             f"  Dirección: {_masked_url()}\n"
             f"{hint}"
+        ) from None
+
+    except _ConnectError as error:
+
+        detail = str(error).strip().splitlines()[-1] if str(error) else ""
+
+        log.error(
+            "No se pudo abrir conexión a PostgreSQL (%s) stats=%s",
+            detail,
+            pool.get_stats(),
+        )
+
+        raise DatabaseError(
+            "No pude conectarme a PostgreSQL.\n"
+            f"  Dirección: {_masked_url()}\n"
+            f"  Detalle:   {detail}"
         ) from None
 
 
@@ -305,4 +550,4 @@ def close() -> None:
             _pool.close()
             _pool = None
 
-    _ready = False
+    _ready = False

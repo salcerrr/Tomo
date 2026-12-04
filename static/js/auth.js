@@ -227,13 +227,23 @@
 
             data = await response.json();
 
-        } catch {
+            if (!response.ok || data.ok === false) {
+                throw new Error(
+                    data.error || `Error del servidor (HTTP ${response.status}).`
+                );
+            }
+
+        } catch (error) {
             body.classList.remove("is-booting");
             body.classList.add("is-guest");
 
             $("authScreen").classList.remove("hidden");
 
-            showError("No se pudo conectar con el servidor.");
+            showError(
+                error && error.message
+                    ? error.message
+                    : "No se pudo conectar con el servidor."
+            );
 
             return;
         }
