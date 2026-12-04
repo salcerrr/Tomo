@@ -118,3 +118,18 @@ def test_la_primera_cuenta_se_queda_con_los_datos_de_antes(tmp_path, new_client)
 def test_sin_datos_viejos_no_se_avisa_de_nada(new_client):
     assert store.legacy_unclaimed() is False
     assert new_client().get("/api/auth/me").get_json()["legacy_unclaimed"] is False
+
+
+def test_error_de_base_en_api_devuelve_json_503(monkeypatch, new_client):
+    def falla(*args, **kwargs):
+        raise db.DatabaseError("PostgreSQL no respondió a tiempo.")
+
+    monkeypatch.setattr(store, "legacy_unclaimed", falla)
+
+    response = new_client().get("/api/auth/me")
+
+    assert response.status_code == 503
+    data = response.get_json()
+    assert data is not None
+    assert data["ok"] is False
+    assert "base de datos" in data["error"].lower()

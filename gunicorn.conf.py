@@ -24,4 +24,5 @@ keepalive = 5
 worker_tmp_dir = "/dev/shm" if os.path.isdir("/dev/shm") else None
 
 accesslog = "-"
-errorlog = "-"
+errorlog = "-"
+capture_output = True

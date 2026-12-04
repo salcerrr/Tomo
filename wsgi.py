@@ -13,6 +13,11 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
+# Asegura que los avisos de reconexión o errores del pool de PostgreSQL
+# aparezcan en los logs de producción (Render / Docker).
+logging.getLogger("psycopg.pool").setLevel(logging.WARNING)
+logging.getLogger("psycopg.pool").propagate = True
+
 from tomo import scheduler  # noqa: E402
 from tomo.server import app  # noqa: E402,F401  (gunicorn busca "app" acá)
 

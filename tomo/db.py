@@ -27,8 +27,16 @@ from tomo.config import DATABASE_URL, MIGRATIONS_DIR
 log = logging.getLogger("tomo.db")
 
 # Cuánto esperar a que PostgreSQL esté disponible al arrancar (por
-# ejemplo, mientras termina de iniciar el contenedor de Docker).
-STARTUP_WAIT_SECONDS = 20
+# ejemplo, mientras termina de iniciar Docker o despierta Neon).
+STARTUP_WAIT_SECONDS = 30
+
+# Tiempos del pool ajustados para bases serverless (Neon suspende tras 5 min
+# sin actividad y los NAT/proxies cortan sockets inactivos silenciosamente).
+CONNECT_TIMEOUT_SECONDS = 10
+POOL_TIMEOUT_SECONDS = 25
+POOL_MAX_IDLE_SECONDS = 180
+POOL_MAX_LIFETIME_SECONDS = 1800
+POOL_RECONNECT_TIMEOUT_SECONDS = 60
 
 # Número arbitrario para que dos procesos no migren a la vez.
 _MIGRATION_LOCK_ID = 727274
@@ -49,6 +57,14 @@ def _masked_url() -> str:
     return re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", DATABASE_URL)
 
 
+def _is_local_database() -> bool:
+
+    return any(
+        host in DATABASE_URL
+        for host in ("@localhost", "@127.0.0.1", "@[::1]", "@db:")
+    )
+
+
 def wait_for_database(seconds: float = STARTUP_WAIT_SECONDS) -> None:
     """Reintenta conectarse hasta que PostgreSQL responda o se acabe el tiempo."""
 
@@ -59,7 +75,9 @@ def wait_for_database(seconds: float = STARTUP_WAIT_SECONDS) -> None:
 
         try:
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=3):
+            with psycopg.connect(
+                DATABASE_URL, connect_timeout=CONNECT_TIMEOUT_SECONDS
+            ):
                 return
 
         except psycopg.OperationalError as error:
@@ -73,13 +91,20 @@ def wait_for_database(seconds: float = STARTUP_WAIT_SECONDS) -> None:
 
     detail = str(last_error).strip().splitlines()[-1] if last_error else ""
 
+    hint = (
+        "Revisá que PostgreSQL esté corriendo (con Docker: "
+        "'docker compose up -d') y que DATABASE_URL sea correcta. "
+        "Más info en el README."
+        if _is_local_database()
+        else "Revisá que DATABASE_URL sea correcta y que la base externa "
+        "esté accesible."
+    )
+
     raise DatabaseError(
         "No pude conectarme a PostgreSQL.\n"
         f"  Dirección: {_masked_url()}\n"
         f"  Detalle:   {detail}\n"
-        "Revisá que PostgreSQL esté corriendo (con Docker: "
-        "'docker compose up -d') y que DATABASE_URL sea correcta. "
-        "Más info en el README."
+        f"{hint}"
     )
 
 
@@ -95,9 +120,19 @@ def get_pool() -> ConnectionPool[Any]:
 
                 pool: ConnectionPool[Any] = ConnectionPool(
                     DATABASE_URL,
-                    min_size=1,
+                    min_size=0,
                     max_size=10,
-                    kwargs={"row_factory": dict_row, "connect_timeout": 5},
+                    max_idle=POOL_MAX_IDLE_SECONDS,
+                    max_lifetime=POOL_MAX_LIFETIME_SECONDS,
+                    reconnect_timeout=POOL_RECONNECT_TIMEOUT_SECONDS,
+                    kwargs={
+                        "row_factory": dict_row,
+                        "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+                        "keepalives": 1,
+                        "keepalives_idle": 30,
+                        "keepalives_interval": 10,
+                        "keepalives_count": 3,
+                    },
                     check=ConnectionPool.check_connection,
                     open=False,
                 )
@@ -122,18 +157,32 @@ def connection():
     transacción; si lanza una excepción, la deshace.
     """
 
+    pool = get_pool()
+
     try:
 
-        with get_pool().connection(timeout=15) as conn:
+        with pool.connection(timeout=POOL_TIMEOUT_SECONDS) as conn:
             yield conn
 
     except PoolTimeout:
 
+        log.error(
+            "PoolTimeout en PostgreSQL (stats=%s)",
+            pool.get_stats(),
+        )
+
+        hint = (
+            "Si acabás de crear el contenedor, esperá un minuto y volvé a "
+            "intentar. Si sigue igual, mirá 'docker logs tomo-db'."
+            if _is_local_database()
+            else "Si la base de datos estaba dormida o saturada, volvé a "
+            "intentar en unos segundos."
+        )
+
         raise DatabaseError(
             "PostgreSQL no respondió a tiempo.\n"
             f"  Dirección: {_masked_url()}\n"
-            "Si acabás de crear el contenedor, esperá un minuto y volvé a "
-            "intentar. Si sigue igual, mirá 'docker logs tomo-db'."
+            f"{hint}"
         ) from None
 
 
@@ -168,10 +217,16 @@ def advisory_lock(key: int):
 
         finally:
 
-            if obtained:
+            if obtained and not conn.closed:
 
-                conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
-                conn.commit()
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+                    conn.commit()
+                except psycopg.Error:
+                    log.warning(
+                        "No se pudo liberar el candado %s (la conexión se cerró)",
+                        key,
+                    )
 
 
 def migrate() -> list[str]:

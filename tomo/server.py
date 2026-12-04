@@ -1375,6 +1375,37 @@ def library_remove(mal_id):
     return jsonify({"ok": True})
 
 
+@app.errorhandler(db.DatabaseError)
+def handle_database_error(error):
+
+    app.logger.error("Error de base de datos en %s: %s", request.path, error)
+
+    if request.path.startswith("/api/"):
+
+        return jsonify({
+            "ok": False,
+            "error": (
+                "La base de datos no respondió a tiempo. "
+                "Probá de nuevo en unos segundos."
+            ),
+        }), 503
+
+    return "La base de datos no respondió a tiempo.", 503
+
+
+@app.errorhandler(500)
+def handle_internal_error(error):
+
+    if request.path.startswith("/api/"):
+
+        return jsonify({
+            "ok": False,
+            "error": "Error interno del servidor. Probá de nuevo en unos segundos.",
+        }), 500
+
+    return "Error interno del servidor.", 500
+
+
 @app.route("/api/health")
 def health():
 
