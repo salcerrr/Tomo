@@ -264,7 +264,41 @@ def clean_old_jobs():
             del discovery_jobs[job_id]
 
 
-def run_discovery(job_id, reading_ids):
+def run_discovery(job_id, reading_ids, reading_mangas=None):
+
+    reading_mangas = reading_mangas or {}
+
+    def build_reading_items(manga_ids, matched_by_id=None):
+
+        matched_by_id = matched_by_id or {}
+        items = []
+
+        for mid in manga_ids or []:
+            found = matched_by_id.get(mid) or {}
+            from_list = reading_mangas.get(mid) or {}
+
+            title = (
+                from_list.get("title")
+                or found.get("title")
+                or f"Manga {mid}"
+            )
+            image = (
+                found.get("image")
+                or jikan.cover_urls.get(mid)
+                or argentina_catalog.covers.get(mid)
+                or None
+            )
+            url = found.get("url") or f"https://myanimelist.net/manga/{mid}"
+
+            items.append({
+                "mal_id": mid,
+                "title": title,
+                "image": image,
+                "url": url,
+            })
+
+        items.sort(key=lambda item: (item.get("title") or "").lower())
+        return items
 
     # --------------------------------
     # Primera etapa: detectar las revistas a partir de los mangas
@@ -323,6 +357,7 @@ def run_discovery(job_id, reading_ids):
         {
             "name": magazine["name"],
             "mal_id": magazine["mal_id"],
+            "manga_ids": magazine.get("manga_ids") or [],
             "available": True
         }
         for magazine in detected["magazines"]
@@ -330,11 +365,17 @@ def run_discovery(job_id, reading_ids):
 
     total = len(magazines)
 
+    reading_by_magazine = {
+        item["name"]: build_reading_items(item["manga_ids"])
+        for item in magazines
+    }
+
     update_job(
         job_id,
         {
             "total_magazines": total,
             "magazines": [item["name"] for item in magazines],
+            "reading_by_magazine": reading_by_magazine,
             "lookup_failed": detected["failed"]
         }
     )
@@ -387,6 +428,7 @@ def run_discovery(job_id, reading_ids):
                     "name": name,
                     "status": "unavailable",
                     "count": 0,
+                    "reading": build_reading_items(magazine.get("manga_ids")),
                     "results": [],
                     "error": magazine.get("error")
                 }
@@ -422,6 +464,11 @@ def run_discovery(job_id, reading_ids):
                 for manga in data["results"]
             ]
 
+            reading_items = build_reading_items(
+                magazine.get("manga_ids"),
+                data.get("reading_matches"),
+            )
+
             add_job_section(
                 job_id,
                 {
@@ -431,6 +478,7 @@ def run_discovery(job_id, reading_ids):
                     "excluded": data["excluded"],
                     "pages_checked": data["pages_checked"],
                     "cache_hit": data.get("cache_hit", False),
+                    "reading": reading_items,
                     "results": results
                 }
             )
@@ -443,6 +491,7 @@ def run_discovery(job_id, reading_ids):
                     "name": name,
                     "status": "error",
                     "count": 0,
+                    "reading": build_reading_items(magazine.get("manga_ids")),
                     "results": [],
                     "error": str(error)
                 }
@@ -459,6 +508,7 @@ def run_discovery(job_id, reading_ids):
                         "name": remaining["name"],
                         "status": "error",
                         "count": 0,
+                        "reading": build_reading_items(remaining.get("manga_ids")),
                         "results": [],
                         "error": (
                             "No se consultó porque la conexión "
@@ -477,6 +527,7 @@ def run_discovery(job_id, reading_ids):
                     "name": name,
                     "status": "error",
                     "count": 0,
+                    "reading": build_reading_items(magazine.get("manga_ids")),
                     "results": [],
                     "error": f"Error inesperado: {error}"
                 }
@@ -684,6 +735,7 @@ def discover():
             "completed_count": 0,
             "total_magazines": 0,
             "magazines": [],
+            "reading_by_magazine": {},
             "lookup_failed": 0,
             "fatal_error": None,
             "sections": [],
@@ -698,11 +750,19 @@ def discover():
         with discovery_jobs_lock:
             discovery_jobs[job_id] = job
 
+        reading_id_set = set(user_list["reading_ids"])
+        reading_mangas = {
+            manga["mal_id"]: {"mal_id": manga["mal_id"], "title": manga.get("title") or ""}
+            for manga in user_list.get("mangas") or []
+            if manga.get("mal_id") in reading_id_set
+        }
+
         thread = threading.Thread(
             target=run_discovery,
             args=(
                 job_id,
-                set(user_list["reading_ids"])
+                reading_id_set,
+                reading_mangas,
             ),
             daemon=True
         )
@@ -773,6 +833,7 @@ def discover_status(job_id):
             "completed_count": job["completed_count"],
             "total_magazines": job["total_magazines"],
             "magazines": job["magazines"],
+            "reading_by_magazine": job.get("reading_by_magazine", {}),
             "lookup_failed": job["lookup_failed"],
             "fatal_error": job["fatal_error"],
             "sections": job["sections"][offset:],

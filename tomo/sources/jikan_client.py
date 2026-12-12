@@ -79,6 +79,9 @@ class JikanClient:
         self.serial_cache = {}
         self.serial_cache_lock = threading.Lock()
 
+        # Portadas ya vistas al consultar /manga/{id} (evita pedidos extra).
+        self.cover_urls = {}
+
         self.disk_lock = threading.Lock()
         self.last_disk_save = 0
 
@@ -405,6 +408,11 @@ class JikanClient:
 
             return self.magazine_cache
 
+        images = (data.get("images") or {}).get("jpg") or {}
+        cover_url = images.get("large_image_url") or images.get("image_url")
+        if cover_url:
+            self.cover_urls[manga_id] = cover_url
+
         magazines = []
         page = 1
 
@@ -502,6 +510,11 @@ class JikanClient:
                 f"para el manga {manga_id}."
             )
 
+        images = (data.get("images") or {}).get("jpg") or {}
+        cover_url = images.get("large_image_url") or images.get("image_url")
+        if cover_url:
+            self.cover_urls[manga_id] = cover_url
+
         magazines = []
 
         for item in data.get("serializations") or []:
@@ -539,6 +552,7 @@ class JikanClient:
         """
 
         magazines = {}
+        magazine_manga_ids = {}
         failed = 0
         consecutive_failures = 0
         last_error = None
@@ -554,7 +568,9 @@ class JikanClient:
                 consecutive_failures = 0
 
                 for magazine in found:
-                    magazines[magazine["mal_id"]] = magazine["name"]
+                    mid = magazine["mal_id"]
+                    magazines[mid] = magazine["name"]
+                    magazine_manga_ids.setdefault(mid, set()).add(manga_id)
 
             except JikanError as error:
 
@@ -587,7 +603,13 @@ class JikanClient:
         return {
             "magazines": sorted(
                 (
-                    {"mal_id": magazine_id, "name": name}
+                    {
+                        "mal_id": magazine_id,
+                        "name": name,
+                        "manga_ids": sorted(
+                            magazine_manga_ids.get(magazine_id, ())
+                        ),
+                    }
                     for magazine_id, name in magazines.items()
                 ),
                 key=lambda item: item["name"].lower()
@@ -919,12 +941,25 @@ class JikanClient:
 
         results = []
         excluded = 0
+        reading_matches = {}
 
         for manga in all_manga:
 
-            if manga.get("mal_id") in reading_ids:
+            mal_id = manga.get("mal_id")
+
+            if mal_id in reading_ids:
 
                 excluded += 1
+                images = (manga.get("images") or {}).get("jpg") or {}
+                reading_matches[mal_id] = {
+                    "mal_id": mal_id,
+                    "title": manga.get("title"),
+                    "url": manga.get("url"),
+                    "image": (
+                        images.get("large_image_url")
+                        or images.get("image_url")
+                    ),
+                }
                 continue
 
             results.append(manga)
@@ -932,6 +967,7 @@ class JikanClient:
         return {
             "results": results,
             "excluded": excluded,
+            "reading_matches": reading_matches,
             "pages_checked": pages_checked,
             "cache_hit": cache_hit
         }

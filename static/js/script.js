@@ -1011,6 +1011,181 @@ function initializeFilters() {
 // Secciones de revistas
 // --------------------------------
 
+// Caché en memoria de portadas para mangas en Reading que no vinieron en la búsqueda.
+const readingCoverCache = new Map();
+const readingCoverQueue = [];
+const readingCoverQueued = new Set();
+let readingCoverRunning = false;
+
+function resolveReadingImage(item) {
+    if (item.image) {
+        return item.image;
+    }
+
+    if (item.mal_id && readingCoverCache.has(item.mal_id)) {
+        return readingCoverCache.get(item.mal_id);
+    }
+
+    return null;
+}
+
+function createReadingCoverPlaceholder() {
+    const placeholder = document.createElement("span");
+    placeholder.className = "reading-chip-cover is-empty";
+    placeholder.textContent = "巻";
+    placeholder.setAttribute("aria-hidden", "true");
+    return placeholder;
+}
+
+function createReadingCoverElement(imageUrl) {
+    if (!imageUrl) {
+        return createReadingCoverPlaceholder();
+    }
+
+    const img = document.createElement("img");
+    img.className = "reading-chip-cover";
+    img.src = imageUrl;
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+
+    img.addEventListener("error", () => {
+        img.replaceWith(createReadingCoverPlaceholder());
+    });
+
+    return img;
+}
+
+function applyCachedReadingCover(malId, imageUrl) {
+    readingCoverCache.set(malId, imageUrl || null);
+
+    for (const section of magazineSections) {
+        if (!Array.isArray(section.reading)) {
+            continue;
+        }
+
+        for (const item of section.reading) {
+            if (item.mal_id === malId && imageUrl) {
+                item.image = imageUrl;
+            }
+        }
+    }
+
+    if (!imageUrl) {
+        return;
+    }
+
+    magazineList
+        .querySelectorAll(`.reading-chip[data-mal-id="${Number(malId)}"]`)
+        .forEach(chip => {
+            const existing = chip.querySelector(".reading-chip-cover");
+
+            if (!existing || existing.tagName === "IMG") {
+                return;
+            }
+
+            existing.replaceWith(createReadingCoverElement(imageUrl));
+        });
+}
+
+async function drainReadingCoverQueue() {
+    if (readingCoverRunning) {
+        return;
+    }
+
+    readingCoverRunning = true;
+
+    try {
+        while (readingCoverQueue.length > 0) {
+            const malId = readingCoverQueue.shift();
+
+            if (readingCoverCache.has(malId)) {
+                continue;
+            }
+
+            try {
+                const data = await getJSON(`/api/argentina/cover/${malId}`);
+                applyCachedReadingCover(malId, data.image || null);
+            } catch {
+                readingCoverCache.set(malId, null);
+            }
+        }
+    } finally {
+        readingCoverRunning = false;
+    }
+}
+
+function enqueueReadingCover(malId) {
+    if (
+        !malId ||
+        readingCoverCache.has(malId) ||
+        readingCoverQueued.has(malId)
+    ) {
+        return;
+    }
+
+    readingCoverQueued.add(malId);
+    readingCoverQueue.push(malId);
+    drainReadingCoverQueue();
+}
+
+function createReadingStrip(readingList, allowCoverFetch) {
+    if (!Array.isArray(readingList) || readingList.length === 0) {
+        return null;
+    }
+
+    const strip = document.createElement("div");
+    strip.className = "magazine-reading";
+
+    const label = document.createElement("span");
+    label.className = "magazine-reading-label";
+    label.textContent = "Leyendo";
+    strip.appendChild(label);
+
+    const chips = document.createElement("div");
+    chips.className = "reading-chips";
+
+    readingList.forEach(item => {
+        const chip = item.url
+            ? document.createElement("a")
+            : document.createElement("span");
+
+        chip.className = "reading-chip";
+
+        if (item.mal_id) {
+            chip.dataset.malId = String(item.mal_id);
+        }
+
+        if (item.url) {
+            chip.href = item.url;
+            chip.target = "_blank";
+            chip.rel = "noopener noreferrer";
+        }
+
+        const labelText = item.title || `Manga #${item.mal_id}`;
+        chip.title = labelText;
+
+        const imageUrl = resolveReadingImage(item);
+        chip.appendChild(createReadingCoverElement(imageUrl));
+
+        if (!imageUrl && allowCoverFetch && item.mal_id) {
+            enqueueReadingCover(item.mal_id);
+        }
+
+        const title = document.createElement("span");
+        title.className = "reading-chip-title";
+        title.textContent = labelText;
+        chip.appendChild(title);
+
+        chips.appendChild(chip);
+    });
+
+    strip.appendChild(chips);
+
+    return strip;
+}
+
+
 function createMagazineSection(section) {
     const container = document.createElement("section");
 
@@ -1055,6 +1230,15 @@ function createMagazineSection(section) {
 
     heading.appendChild(count);
     container.appendChild(heading);
+
+    const readingStrip = createReadingStrip(
+        section.reading,
+        section.status !== "pending"
+    );
+
+    if (readingStrip) {
+        container.appendChild(readingStrip);
+    }
 
     if (section.status === "pending") {
         const pending = document.createElement("div");
@@ -1198,6 +1382,12 @@ function updateSection(section, soft = false) {
     );
 
     if (index !== -1) {
+        const existing = magazineSections[index];
+
+        if (!Array.isArray(section.reading) && Array.isArray(existing.reading)) {
+            section.reading = existing.reading;
+        }
+
         magazineSections[index] = section;
     } else {
         magazineSections.push(section);
@@ -1223,6 +1413,7 @@ function initializeMagazines(magazines) {
         name: magazine.name,
         status: "pending",
         count: null,
+        reading: Array.isArray(magazine.reading) ? magazine.reading : [],
         results: []
     }));
 
@@ -1311,8 +1502,13 @@ async function pollDiscovery(jobId) {
         // Las revistas se detectan en el servidor a partir de los
         // mangas en Reading; recién se conocen cuando termina esa etapa.
         if (!magazinesInitialized && data.magazines.length > 0) {
+            const readingByMagazine = data.reading_by_magazine || {};
+
             initializeMagazines(
-                data.magazines.map(name => ({ name }))
+                data.magazines.map(name => ({
+                    name,
+                    reading: readingByMagazine[name] || []
+                }))
             );
 
             magazinesInitialized = true;

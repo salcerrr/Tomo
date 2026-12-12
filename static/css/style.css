@@ -952,6 +952,80 @@ input[type="number"].field {
     font-weight: 700;
 }
 
+.magazine-reading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin: -2px 20px 14px 0;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line-soft);
+}
+
+.magazine-reading-label {
+    flex: none;
+    color: var(--faint);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.reading-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+}
+
+.reading-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 240px;
+    padding: 4px 10px 4px 4px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-small);
+    color: var(--text);
+    text-decoration: none;
+    transition: border-color 0.15s, background-color 0.15s;
+}
+
+a.reading-chip:hover {
+    border-color: var(--accent);
+    background: var(--raised);
+}
+
+.reading-chip-cover {
+    flex: none;
+    display: block;
+    width: 26px;
+    height: 38px;
+    border-radius: 3px;
+    object-fit: cover;
+    background: var(--raised);
+}
+
+.reading-chip-cover.is-empty {
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--line-soft);
+    color: var(--faint);
+    font-size: 0.72rem;
+}
+
+.reading-chip-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.84rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
 .magazine-section-dim {
     opacity: 0.55;
 }
@@ -2254,6 +2328,16 @@ body.is-guest footer {
     .manga-rail {
         align-items: flex-start;
         scroll-snap-type: none;
+    }
+
+    .magazine-reading {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 6px;
+    }
+
+    .reading-chip {
+        max-width: 100%;
     }
 
     .manga-card {
