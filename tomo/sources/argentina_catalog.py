@@ -886,36 +886,44 @@ class ArgentinaCatalog:
         self._last_request[kind] = time.time()
 
     def _get(self, kind: str, url: str, interval: float, **kwargs):
-        """GET con pausa entre pedidos y reintento ante HTTP 429."""
+        """
+        GET con pausa entre pedidos y reintento ante cortes de red,
+        timeouts y errores HTTP pasajeros (429, 500, 502, 503, 504).
+        """
 
+        retryable_statuses = {429, 500, 502, 503, 504}
+        max_attempts = 4
         last = None
 
-        for attempt in range(3):
+        for attempt in range(max_attempts):
 
             self._throttle(kind, interval)
 
             try:
                 response = self.session.get(url, timeout=30, **kwargs)
 
-            except requests.ConnectionError:
-                # Cortes de conexión sueltos: se reintenta antes de fallar.
-                if attempt == 2:
+            except (requests.ConnectionError, requests.Timeout):
+                # Cortes de conexión o timeouts sueltos: se reintenta antes de fallar.
+                if attempt == max_attempts - 1:
                     raise
 
-                time.sleep(2 * (attempt + 1))
+                time.sleep(min(3 * (2 ** attempt), 30))
                 continue
 
             last = response
 
-            if response.status_code != 429:
+            if response.status_code not in retryable_statuses:
                 return response
+
+            if attempt == max_attempts - 1:
+                return last
 
             try:
                 wait = float(response.headers.get("Retry-After", ""))
             except ValueError:
-                wait = 3 * (attempt + 1)
+                wait = 3 * (2 ** attempt)
 
-            time.sleep(min(wait, 30))
+            time.sleep(min(max(wait, 1.0), 30.0))
 
         return last
 
@@ -1806,6 +1814,131 @@ class ArgentinaCatalog:
     # Consultas
     # --------------------------------
 
+    def _resolve_catalog_locked(
+        self,
+        mal_id: int,
+        titles: Optional[list[str]] = None,
+    ) -> Optional[dict]:
+        """Resuelve solo desde fuentes automáticas (requiere self.lock)."""
+
+        stack = self.stacks.get(mal_id)
+        ivrea = None
+
+        slug = self.links.get(mal_id)
+
+        if slug and slug in self.ivrea:
+            ivrea = self.ivrea[slug]
+
+        elif titles:
+
+            candidates: set[str] = {
+                found
+                for key in title_keys(*titles)
+                if (found := self._ivrea_index.get(key))
+            }
+
+            if stack:
+                candidates |= {
+                    found
+                    for key in title_keys(
+                        stack.get("title"),
+                        stack.get("title_english"),
+                    )
+                    if (found := self._ivrea_index.get(key))
+                }
+
+            if len(candidates) == 1:
+
+                slug = next(iter(candidates))
+                ivrea = self.ivrea.get(slug)
+
+                if ivrea:
+                    self.links[mal_id] = slug
+
+        if not stack and not ivrea:
+
+            # Serie nueva anunciada en /proximas/ antes de existir su ficha.
+            cal_upcoming = self.upcoming_for_titles(titles)
+
+            if not cal_upcoming:
+                return None
+
+            cal_slug = next(
+                (ev.get("slug") for ev in cal_upcoming if ev.get("slug")),
+                None,
+            )
+
+            return {
+                "upcoming": cal_upcoming,
+                "mal_id": mal_id,
+                "title": (titles or [""])[0],
+                "publisher": "Ivrea",
+                "volumes_ar": None,
+                "ar_status": "Próximamente",
+                "image": self.covers.get(mal_id) or None,
+                "url": (
+                    f"{IVREA_BASE}/titulo/{cal_slug}/"
+                    if cal_slug else f"{IVREA_BASE}/proximas/"
+                ),
+                "sources": ["calendar"],
+            }
+
+        sources = []
+
+        if ivrea:
+            sources.append("ivrea")
+
+        if stack:
+            sources.append("stacks")
+
+        volumes = None
+        status = None
+
+        if ivrea and ivrea.get("volumes_ar") is not None:
+            volumes = ivrea["volumes_ar"]
+            status = ivrea.get("status_ar")
+
+        if volumes is None and stack:
+            volumes = stack.get("volumes_ar")
+
+        if status is None and stack:
+            status = stack.get("status")
+
+        # Si el calendario dice que un tomo ya salió (hoy o antes) y la
+        # ficha guardada todavía no lo cuenta, vale el del calendario.
+        released = self.released_volume((ivrea or {}).get("slug"))
+
+        if released and (volumes is None or released > volumes):
+            volumes = released
+
+        upcoming = (
+            self.upcoming_for((ivrea or {}).get("slug"))
+            or self.upcoming_for_titles(titles)
+        )
+
+        return {
+            "upcoming": upcoming,
+            "mal_id": mal_id,
+            "title": (
+                (stack or {}).get("title")
+                or (ivrea or {}).get("title")
+            ),
+            "publisher": (
+                "Ivrea" if ivrea
+                else _normalize_publisher((stack or {}).get("publisher"))
+            ),
+            "volumes_ar": volumes,
+            "ar_status": _normalize_status(status),
+            "image": (
+                (stack or {}).get("image")
+                or (ivrea or {}).get("image")
+                or self.covers.get(mal_id)
+                or None
+            ),
+            "url": (ivrea or {}).get("url"),
+            "sources": sources,
+        }
+
     def resolve(
         self,
         mal_id: int,
@@ -1815,8 +1948,9 @@ class ArgentinaCatalog:
         """
         Datos de edición argentina de un manga, o None si no se sabe
         que se publique. titles sirve para emparejar con Ivrea.
-        manual son las correcciones del usuario (mal_id -> datos):
-        tienen prioridad sobre las fuentes automáticas.
+        manual son las cargas/correcciones del usuario (mal_id -> datos):
+        si coinciden con el catálogo automático (p. ej. Ivrea), conservan
+        el vínculo, el calendario y los avisos de próximas salidas.
         """
 
         mal_id = int(mal_id)
@@ -1830,134 +1964,101 @@ class ArgentinaCatalog:
             if correction and correction.get("hidden"):
                 return None
 
-            if correction:
-                return {
-                    "mal_id": mal_id,
-                    "title": correction.get("title"),
-                    "publisher": _normalize_publisher(correction.get("publisher")),
-                    "volumes_ar": correction.get("volumes_ar"),
-                    "ar_status": _normalize_status(correction.get("status")),
-                    "image": correction.get("image") or self.covers.get(mal_id) or None,
-                    "url": None,
-                    "sources": ["manual"],
-                }
+            lookup_titles: list[str] = []
 
-            stack = self.stacks.get(mal_id)
-            ivrea = None
+            for raw_title in (
+                *(titles or ()),
+                (correction or {}).get("title"),
+                (correction or {}).get("title_english"),
+            ):
+                if raw_title and raw_title not in lookup_titles:
+                    lookup_titles.append(raw_title)
 
-            slug = self.links.get(mal_id)
-
-            if slug and slug in self.ivrea:
-                ivrea = self.ivrea[slug]
-
-            elif titles:
-
-                candidates: set[str] = {
-                    found
-                    for key in title_keys(*titles)
-                    if (found := self._ivrea_index.get(key))
-                }
-
-                if stack:
-                    candidates |= {
-                        found
-                        for key in title_keys(
-                            stack.get("title"),
-                            stack.get("title_english"),
-                        )
-                        if (found := self._ivrea_index.get(key))
-                    }
-
-                if len(candidates) == 1:
-
-                    slug = next(iter(candidates))
-                    ivrea = self.ivrea.get(slug)
-
-                    if ivrea:
-                        self.links[mal_id] = slug
-
-            if not stack and not ivrea:
-
-                # Serie nueva anunciada en /proximas/ antes de existir su ficha.
-                cal_upcoming = self.upcoming_for_titles(titles)
-
-                if not cal_upcoming:
-                    return None
-
-                cal_slug = next(
-                    (ev.get("slug") for ev in cal_upcoming if ev.get("slug")),
-                    None,
-                )
-
-                return {
-                    "upcoming": cal_upcoming,
-                    "mal_id": mal_id,
-                    "title": (titles or [""])[0],
-                    "publisher": "Ivrea",
-                    "volumes_ar": None,
-                    "ar_status": "Próximamente",
-                    "image": self.covers.get(mal_id) or None,
-                    "url": (
-                        f"{IVREA_BASE}/titulo/{cal_slug}/"
-                        if cal_slug else f"{IVREA_BASE}/proximas/"
-                    ),
-                    "sources": ["calendar"],
-                }
-
-            sources = []
-
-            if ivrea:
-                sources.append("ivrea")
-
-            if stack:
-                sources.append("stacks")
-
-            volumes = None
-            status = None
-
-            if ivrea and ivrea.get("volumes_ar") is not None:
-                volumes = ivrea["volumes_ar"]
-                status = ivrea.get("status_ar")
-
-            if volumes is None and stack:
-                volumes = stack.get("volumes_ar")
-
-            if status is None and stack:
-                status = stack.get("status")
-
-            # Si el calendario dice que un tomo ya salió (hoy o antes) y la
-            # ficha guardada todavía no lo cuenta, vale el del calendario.
-            released = self.released_volume((ivrea or {}).get("slug"))
-
-            if released and (volumes is None or released > volumes):
-                volumes = released
-
-            upcoming = (
-                self.upcoming_for((ivrea or {}).get("slug"))
-                or self.upcoming_for_titles(titles)
+            catalog_info = self._resolve_catalog_locked(
+                mal_id,
+                lookup_titles or None,
             )
 
+            if not correction:
+                return catalog_info
+
+            manual_publisher = _normalize_publisher(correction.get("publisher"))
+            manual_volumes = correction.get("volumes_ar")
+            manual_status = _normalize_status(correction.get("status"))
+            is_auto = bool(correction.get("auto"))
+
+            catalog_publisher = (
+                catalog_info.get("publisher") if catalog_info else None
+            )
+            same_publisher = bool(catalog_info) and (
+                not manual_publisher
+                or not catalog_publisher
+                or catalog_publisher == manual_publisher
+            )
+
+            if same_publisher and catalog_info:
+
+                sources = list(catalog_info.get("sources") or [])
+                if "manual" not in sources:
+                    sources.append("manual")
+
+                publisher = catalog_publisher or manual_publisher
+
+                if is_auto:
+                    volumes = (
+                        catalog_info.get("volumes_ar")
+                        if catalog_info.get("volumes_ar") is not None
+                        else manual_volumes
+                    )
+                    status = catalog_info.get("ar_status") or manual_status
+                    image = (
+                        catalog_info.get("image")
+                        or correction.get("image")
+                        or self.covers.get(mal_id)
+                        or None
+                    )
+                else:
+                    volumes = (
+                        manual_volumes
+                        if manual_volumes is not None
+                        else catalog_info.get("volumes_ar")
+                    )
+                    status = manual_status or catalog_info.get("ar_status")
+                    image = (
+                        correction.get("image")
+                        or catalog_info.get("image")
+                        or self.covers.get(mal_id)
+                        or None
+                    )
+
+                return {
+                    "mal_id": mal_id,
+                    "title": correction.get("title") or catalog_info.get("title"),
+                    "publisher": publisher,
+                    "volumes_ar": volumes,
+                    "ar_status": status,
+                    "image": image,
+                    "url": catalog_info.get("url"),
+                    "upcoming": catalog_info.get("upcoming") or [],
+                    "sources": sources,
+                    "auto": is_auto,
+                }
+
             return {
-                "upcoming": upcoming,
                 "mal_id": mal_id,
-                "title": (
-                    (stack or {}).get("title")
-                    or (ivrea or {}).get("title")
-                ),
-                "publisher": (
-                    "Ivrea" if ivrea
-                    else _normalize_publisher((stack or {}).get("publisher"))
-                ),
-                "volumes_ar": volumes,
-                "ar_status": _normalize_status(status),
+                "title": correction.get("title"),
+                "publisher": manual_publisher,
+                "volumes_ar": manual_volumes,
+                "ar_status": manual_status,
                 "image": (
-                    (stack or {}).get("image")
-                    or (ivrea or {}).get("image")
+                    correction.get("image")
                     or self.covers.get(mal_id)
                     or None
                 ),
-                "url": (ivrea or {}).get("url"),
-                "sources": sources,
+                "url": None,
+                "upcoming": [],
+                "sources": ["manual"],
+                "auto": False,
             }
 
     def match_list(

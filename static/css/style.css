@@ -1500,6 +1500,20 @@ a.reading-chip:hover {
    MI BIBLIOTECA
 ============================================================ */
 
+.lib-head-side {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 16px 24px;
+}
+
+.empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+}
+
 .stat-row {
     display: flex;
     gap: 28px;
@@ -1983,6 +1997,41 @@ a.reading-chip:hover {
     height: 60px;
     object-fit: cover;
     border-radius: 3px;
+}
+
+.search-text .search-catalog-badge {
+    margin-top: 2px;
+    color: var(--accent-strong);
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.catalog-hint {
+    padding: 9px 12px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(114, 159, 255, 0.25);
+    border-radius: var(--radius-small);
+    color: var(--accent-strong);
+    font-size: 0.84rem;
+    line-height: 1.4;
+}
+
+.dialog-form .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    color: var(--text);
+    font-size: 0.9rem;
+    cursor: pointer;
+    user-select: none;
+}
+
+.checkbox-field input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
 }
 
 

@@ -1008,21 +1008,27 @@ def argentina_refresh():
 @login_required
 def argentina_list():
 
+    uid = user_id()
+    manual = store.load_manual(uid)
+    visible_manual = [
+        entry for entry in manual.values()
+        if not entry.get("hidden")
+    ]
+
     try:
         user_list = get_list()
+        mangas = user_list.get("mangas", [])
 
     except MangaListError as error:
 
-        return jsonify({
-            "ok": False,
-            "error": str(error)
-        }), 400
+        if not visible_manual:
+            return jsonify({
+                "ok": False,
+                "error": str(error)
+            }), 400
 
-    mangas = user_list.get("mangas", [])
+        mangas = []
 
-    uid = user_id()
-
-    manual = store.load_manual(uid)
     owned_library = store.load_library(uid)
 
     found, rest = argentina_catalog.match_list(mangas, manual)
@@ -1050,7 +1056,12 @@ def argentina_list():
         if entry.get("hidden") or mal_id in in_list:
             continue
 
-        info = argentina_catalog.resolve(mal_id, None, manual)
+        entry_titles = [
+            t for t in (entry.get("title"), entry.get("title_english"))
+            if t
+        ] or None
+
+        info = argentina_catalog.resolve(mal_id, entry_titles, manual)
 
         if info:
             items.append({
@@ -1119,6 +1130,8 @@ def argentina_search():
             "error": str(error)
         }), 502
 
+    argentina_catalog.reload_if_changed()
+
     results = []
 
     for manga in response.get("data") or []:
@@ -1128,17 +1141,35 @@ def argentina_search():
         if not mal_id:
             continue
 
+        title = manga.get("title")
+        title_english = manga.get("title_english")
+        lookup_titles = [t for t in (title, title_english) if t] or None
+        match = argentina_catalog.resolve(mal_id, lookup_titles)
+
+        catalog_match = None
+
+        if match:
+            catalog_match = {
+                "publisher": match.get("publisher"),
+                "volumes_ar": match.get("volumes_ar"),
+                "ar_status": match.get("ar_status"),
+                "image": match.get("image"),
+                "url": match.get("url"),
+                "sources": match.get("sources") or [],
+            }
+
         results.append({
             "mal_id": mal_id,
-            "title": manga.get("title"),
-            "title_english": manga.get("title_english"),
+            "title": title,
+            "title_english": title_english,
             "type": manga.get("type"),
             "volumes": manga.get("volumes"),
             "image": (
                 ((manga.get("images") or {}).get("jpg") or {})
                 .get("image_url")
             ),
-            "url": manga.get("url")
+            "url": manga.get("url"),
+            "catalog": catalog_match,
         })
 
     return jsonify({
@@ -1236,6 +1267,7 @@ def argentina_manual_set():
         }), 400
 
     title = str(body.get("title") or "").strip()[:200]
+    title_english = str(body.get("title_english") or "").strip()[:200] or None
     publisher = str(body.get("publisher") or "").strip()[:80]
 
     if not mal_id or not title or not publisher:
@@ -1247,10 +1279,12 @@ def argentina_manual_set():
 
     status = str(body.get("status") or "").strip()[:40] or None
     image = str(body.get("image") or "").strip()[:500] or None
+    auto = bool(body.get("auto"))
+    add_to_library = bool(body.get("add_to_library"))
 
-    # Si lo marcabas como "no se publica", deja de estarlo: la entrada
-    # manual reemplaza a la de "oculto".
-    store.save_manual_entry(user_id(), mal_id, {
+    uid = user_id()
+
+    entry = {
         "mal_id": mal_id,
         "title": title,
         "publisher": publisher,
@@ -1258,9 +1292,36 @@ def argentina_manual_set():
         "status": status,
         "image": image,
         "added_at": time.time(),
-    })
+    }
 
-    return jsonify({"ok": True})
+    if title_english:
+        entry["title_english"] = title_english
+
+    if auto:
+        entry["auto"] = True
+
+    # Si lo marcabas como "no se publica", deja de estarlo: la entrada
+    # manual reemplaza a la de "oculto".
+    store.save_manual_entry(uid, mal_id, entry)
+
+    if add_to_library:
+        manual = store.load_manual(uid)
+        resolved = argentina_catalog.resolve(
+            mal_id,
+            [t for t in (title, title_english) if t] or None,
+            manual,
+        ) or {}
+        library.add_series(
+            uid,
+            mal_id,
+            title=title,
+            image=resolved.get("image") or image,
+        )
+
+    return jsonify({
+        "ok": True,
+        "in_library": library.get(uid, mal_id) is not None,
+    })
 
 
 @app.route("/api/argentina/manual/<int:mal_id>", methods=["DELETE"])
@@ -1307,9 +1368,15 @@ def library_item(entry, manual=None, cover_colors=None):
     if manual is None:
         manual = store.load_manual(user_id())
 
+    manual_entry = manual.get(entry["mal_id"]) or {}
+    lookup_titles = [
+        t for t in (entry.get("title"), manual_entry.get("title_english"))
+        if t
+    ] or None
+
     info = argentina_catalog.resolve(
         entry["mal_id"],
-        [entry.get("title")],
+        lookup_titles,
         manual
     ) or {}
 

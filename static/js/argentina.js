@@ -868,7 +868,8 @@
             const labels = {
                 manual: "Cargado por vos",
                 ivrea: "Catálogo de Ivrea",
-                stacks: "Lista de MyAnimeList"
+                stacks: "Lista de MyAnimeList",
+                calendar: "Calendario de Ivrea"
             };
 
             sources.appendChild(el(
@@ -921,7 +922,8 @@
                     image: item.image,
                     publisher: item.publisher || "",
                     volumes: item.volumes_ar,
-                    status: item.ar_status || ""
+                    status: item.ar_status || "",
+                    inLibrary: Boolean(item.in_library)
                 });
             });
 
@@ -1112,6 +1114,8 @@
 
     const ManualDialog = {
         chosen: null,
+        catalogMatch: null,
+        defaultAddToLibrary: false,
 
         init() {
             $("manualCancel").addEventListener("click", () => {
@@ -1133,14 +1137,44 @@
             });
         },
 
+        setStatusValue(status) {
+            const select = $("manualStatus");
+            const value = status || "";
+
+            const hasOption = Array.from(select.options).some(
+                opt => opt.value === value
+            );
+
+            select.value = hasOption ? value : "";
+        },
+
+        renderCatalogHint() {
+            const hint = $("manualCatalogHint");
+
+            if (!this.catalogMatch) {
+                hideBox(hint);
+                return;
+            }
+
+            const publisher = this.catalogMatch.publisher || "catálogo local";
+            const parts = [
+                `Encontrado en el catálogo (${publisher}).`,
+                "Los datos se autocompletaron y, si los dejás así, se actualizan solos con las próximas salidas y avisos por mail."
+            ];
+
+            showBox(hint, parts.join(" "));
+        },
+
         open(values) {
             this.chosen = values.mal_id
                 ? {
                     mal_id: values.mal_id,
                     title: values.title,
+                    title_english: values.title_english || null,
                     image: values.image || null
                 }
                 : null;
+            this.catalogMatch = null;
 
             const known = new Set(KNOWN_PUBLISHERS);
 
@@ -1162,11 +1196,17 @@
 
             $("manualPublisher").value = values.publisher || "";
             $("manualVolumes").value = values.volumes ?? "";
-            $("manualStatus").value = values.status || "";
+            this.setStatusValue(values.status || "");
             $("manualQuery").value = "";
             $("manualResults").replaceChildren();
 
+            const alreadyInLibrary = Boolean(values.inLibrary);
+            this.defaultAddToLibrary = Boolean(values.addToLibrary);
+            $("manualAddLibraryRow").classList.toggle("hidden", alreadyInLibrary);
+            $("manualAddLibrary").checked = !alreadyInLibrary && this.defaultAddToLibrary;
+
             hideBox($("manualError"));
+            hideBox($("manualCatalogHint"));
 
             this.showChosen();
 
@@ -1206,7 +1246,15 @@
 
                     change.addEventListener("click", () => {
                         this.chosen = null;
+                        this.catalogMatch = null;
+                        $("manualPublisher").value = "";
+                        $("manualVolumes").value = "";
+                        this.setStatusValue("");
+                        $("manualAddLibraryRow").classList.remove("hidden");
+                        $("manualAddLibrary").checked = this.defaultAddToLibrary;
+                        hideBox($("manualCatalogHint"));
                         this.showChosen();
+                        $("manualQuery").focus();
                     });
 
                     box.appendChild(change);
@@ -1243,7 +1291,8 @@
                 data.results.forEach(result => {
                     const row = el("li", "search-row");
 
-                    row.appendChild(coverNode(result.image, "search-cover"));
+                    const previewImage = (result.catalog && result.catalog.image) || result.image;
+                    row.appendChild(coverNode(previewImage, "search-cover"));
 
                     const text = el("div", "search-text");
 
@@ -1256,6 +1305,22 @@
 
                     if (detail) text.appendChild(el("span", "", detail));
 
+                    if (result.catalog) {
+                        const catParts = [
+                            result.catalog.publisher,
+                            result.catalog.volumes_ar != null
+                                ? plural(result.catalog.volumes_ar, "tomo", "tomos")
+                                : null,
+                            result.catalog.ar_status
+                        ].filter(Boolean);
+
+                        text.appendChild(el(
+                            "span",
+                            "search-catalog-badge",
+                            `En catálogo AR: ${catParts.join(" · ")}`
+                        ));
+                    }
+
                     row.appendChild(text);
 
                     const pick = el("button", "btn btn-ghost btn-small", "Elegir");
@@ -1263,15 +1328,42 @@
                     pick.type = "button";
 
                     pick.addEventListener("click", () => {
+                        const match = result.catalog || null;
+
                         this.chosen = {
                             mal_id: result.mal_id,
                             title: result.title,
-                            image: result.image
+                            title_english: result.title_english || null,
+                            image: (match && match.image) || result.image || null
                         };
+                        this.catalogMatch = match;
 
+                        if (match) {
+                            $("manualPublisher").value = match.publisher || "";
+                            $("manualVolumes").value = match.volumes_ar ?? "";
+                            this.setStatusValue(match.ar_status || "");
+                        } else {
+                            $("manualPublisher").value = "";
+                            $("manualVolumes").value = "";
+                            this.setStatusValue("");
+                        }
+
+                        const existingLib =
+                            Library.items.some(item => item.mal_id === result.mal_id) ||
+                            Argentina.items.some(
+                                item => item.mal_id === result.mal_id && item.in_library
+                            );
+                        $("manualAddLibraryRow").classList.toggle("hidden", existingLib);
+                        $("manualAddLibrary").checked = !existingLib && this.defaultAddToLibrary;
+
+                        this.renderCatalogHint();
                         this.showChosen();
 
-                        $("manualPublisher").focus();
+                        if (match) {
+                            $("manualSave").focus();
+                        } else {
+                            $("manualPublisher").focus();
+                        }
                     });
 
                     row.appendChild(pick);
@@ -1284,6 +1376,23 @@
 
                 showBox($("manualError"), error.message);
             }
+        },
+
+        matchesCatalogValues(publisher, volumes, status) {
+            if (!this.catalogMatch) return false;
+
+            const catPub = (this.catalogMatch.publisher || "").trim().toLowerCase();
+            const curPub = publisher.trim().toLowerCase();
+            if (catPub && curPub !== catPub) return false;
+
+            const catVol = this.catalogMatch.volumes_ar ?? null;
+            if (volumes !== catVol) return false;
+
+            const catStatus = (this.catalogMatch.ar_status || "").trim();
+            const curStatus = (status || "").trim();
+            if (catStatus && curStatus !== catStatus) return false;
+
+            return true;
         },
 
         async save() {
@@ -1308,6 +1417,13 @@
                 return;
             }
 
+            const volumes = volumesText === "" ? null : Number(volumesText);
+            const status = $("manualStatus").value;
+            const addToLibrary =
+                !$("manualAddLibraryRow").classList.contains("hidden") &&
+                $("manualAddLibrary").checked;
+            const auto = this.matchesCatalogValues(publisher, volumes, status);
+
             $("manualSave").disabled = true;
 
             try {
@@ -1316,18 +1432,28 @@
                     body: {
                         mal_id: this.chosen.mal_id,
                         title: this.chosen.title,
+                        title_english: this.chosen.title_english || null,
                         image: this.chosen.image,
                         publisher,
-                        volumes_ar: volumesText === "" ? null : Number(volumesText),
-                        status: $("manualStatus").value
+                        volumes_ar: volumes,
+                        status,
+                        auto,
+                        add_to_library: addToLibrary
                     }
                 });
 
                 $("manualDialog").close();
 
-                toast(`Guardado: ${this.chosen.title}`);
+                toast(
+                    addToLibrary
+                        ? `Guardado y agregado a Mi biblioteca: ${this.chosen.title}`
+                        : `Guardado: ${this.chosen.title}`
+                );
+
+                Library.refreshCount();
 
                 if (currentView() === "argentina") Argentina.enter();
+                if (currentView() === "biblioteca") Library.enter();
 
             } catch (error) {
                 showBox($("manualError"), error.message);
@@ -1407,6 +1533,10 @@
             $("libSearch").addEventListener("input", event => {
                 this.query = event.target.value.trim().toLowerCase();
                 this.render();
+            });
+
+            $("addLibraryMangaButton").addEventListener("click", () => {
+                ManualDialog.open({ addToLibrary: true });
             });
 
             // Cierra los selectores de color abiertos al hacer clic afuera.
@@ -1557,11 +1687,20 @@
                     "tomos que tenés en papel."
                 ));
 
-                const go = el("a", "btn btn-primary", "Ir a En Argentina");
+                const actions = el("div", "empty-actions");
 
+                const addNow = el("button", "btn btn-primary", "Agregar un manga");
+                addNow.type = "button";
+                addNow.addEventListener("click", () => {
+                    ManualDialog.open({ addToLibrary: true });
+                });
+
+                const go = el("a", "btn btn-ghost", "Ir a En Argentina");
                 go.href = "#/argentina";
 
-                empty.appendChild(go);
+                actions.appendChild(addNow);
+                actions.appendChild(go);
+                empty.appendChild(actions);
 
                 list.appendChild(empty);
 
